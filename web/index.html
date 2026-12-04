@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CHA-BAGAN OPS AI — Is it burning? What broke?</title>
+<title>CHA-BAGAN OPS AI — Is it burning? What broke? What should we do?</title>
 <style>
   :root { --bg:#f6f5f1; --card:#fff; --ink:#1d1f1c; --mute:#5d625b; --line:#dedcd3;
           --burn:#b3261e; --ok:#1f6f43; --warn:#8a5a00; --accent:#2f5d50; }
@@ -46,6 +46,15 @@
   .override { background:#fbf3e2; border-radius:6px; padding:10px 12px; margin:8px 0 0; }
   .link { background:none; border:0; color:var(--accent); text-decoration:underline; font:inherit; cursor:pointer; padding:0; margin-left:6px; }
   .link:focus-visible { outline:3px solid #f0b429; outline-offset:2px; }
+  .status.ALLOWED { background:var(--ok); } .status.HELD { background:var(--warn); } .status.REFUSED { background:var(--burn); }
+  .action { border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-top:12px; }
+  .action.REFUSED, .action.HELD { border-width:2px; } .action.REFUSED { border-color:var(--burn); } .action.HELD { border-color:var(--warn); }
+  .action h3 { font-size:16px; margin:0 0 4px; font-weight:600; }
+  .guards { margin:10px 0 0; } .guards td { padding:5px 8px; font-size:14px; } .guards td:first-child { white-space:nowrap; }
+  .g-pass { color:var(--ok); } .g-hold { color:var(--warn); font-weight:600; } .g-refuse { color:var(--burn); font-weight:700; } .g-skip { color:var(--mute); }
+  .role { display:flex; gap:6px; align-items:center; font-size:13px; color:var(--mute); }
+  .role select { font:inherit; padding:4px 6px; border-radius:6px; border:1px solid var(--line); }
+  .primary:disabled { background:var(--line); color:var(--mute); cursor:not-allowed; }
   .SUPPORTED { background:var(--accent); } .CORRELATED { background:var(--warn); } .INSUFFICIENT { background:var(--burn); }
   .cause { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:12px 0; }
   .cause dt { color:var(--mute); font-size:13px; } .cause dd { margin:0; }
@@ -58,6 +67,8 @@
 <header>
   <h1>CHA-BAGAN OPS AI</h1>
   <span class="errata" id="errata"></span>
+  <label class="role">Acting as <select id="role">
+    <option>sre-demo</option><option>platform-demo</option><option>payments-owner</option><option>em-demo</option></select></label>
   <nav id="tabs" aria-label="Scenario"></nav>
 </header>
 <main id="main"><section><p class="sub">Loading…</p></section></main>
@@ -128,7 +139,39 @@ function chainCard(c) {
   </section>`;
 }
 
+const ICON = { pass: "✅ pass", hold: "⏸ hold", refuse: "❌ refuse", "not checked": "— not checked" };
+const CLS = { pass: "g-pass", hold: "g-hold", refuse: "g-refuse", "not checked": "g-skip" };
+const role = () => document.getElementById("role").value;
+
+function planCard(p) {
+  if (p.no_incident) return "";  // the What broke? card already says there is nothing to do
+  const items = p.decisions.map(d => {
+    const a = d.action, held = d.verdict === "HELD", can = p.approvers.includes(role());
+    const guardRows = d.guards.map(g => `<tr><td class="${CLS[g.status]}">${ICON[g.status]}</td><td>${esc(g.guard)}</td><td>${esc(g.reason)}</td></tr>`).join("");
+    const next = d.verdict === "REFUSED" ? `<p class="note">Do not apply this to the live cluster. Fix it in Git instead, the way the bad change came in (revert pull request, Feature 5).</p>`
+      : d.verdict === "ALLOWED" ? `<p class="note">May run without waiting for a human. Execution itself comes with Feature 9.</p>`
+      : `<div class="row" style="margin-top:10px"><button class="primary" data-approve="${esc(a.id)}" ${can ? "" : "disabled"}>Approve as ${esc(role())}</button>
+         <span class="sub">${can ? "releases every hold above; a refusal can never be approved" : `only ${p.approvers.map(esc).join(" or ")} can approve: switch role at the top`}</span></div>`;
+    return `<div class="action ${d.verdict}">
+      <p class="answer" style="font-size:17px"><span class="status ${d.verdict}">${d.verdict}</span>${esc(a.title)}</p>
+      <p class="sub">Ladder: <b>${esc(a.level)}</b> · ${esc(a.idempotency)} · ${a.reversible ? "reversible" : "not reversible"} · blast radius: ${esc(a.blast_scope)}</p>
+      <p style="margin:8px 0 0"><b>Why:</b> ${esc(d.reason)}</p>
+      <table class="guards"><tbody>${guardRows}</tbody></table>${next}</div>`;
+  }).join("");
+  return `<section aria-live="polite">
+    <h2>What should we do? · safety chain · autonomy ${esc(p.autonomy_level)} · decided at ${bst(p.decided_at)}</h2>
+    <p class="sub">Actions from the recovery ladder, least to most invasive. Guards run in a fixed order: a refusal stops the chain, a hold waits for an approver.</p>
+    ${items}
+    <p class="note"><button class="link" id="record-plan">Record this plan in history</button> writes <code>plan_proposed</code>, <code>approval_requested</code> and <code>action_refused</code>.</p>
+    <p class="err" id="plan-error" role="alert"></p>
+  </section>`;
+}
+
 function noteText(e) {
+  if (e.event_type === "plan_proposed") return e.note.actions.map(a => `${a.level}: ${a.verdict}`).join(" · ");
+  if (e.event_type === "approval_requested") return `${e.note.title}: ${e.note.reasons.join("; ")}`;
+  if (e.event_type === "action_refused") return `${e.note.title}: ${e.note.guard}: ${e.note.reason}`;
+  if (e.event_type === "approval_granted") return `${e.note.title}: released ${e.note.released.length} hold(s)`;
   const t = e.note;
   if (e.event_type === "indicator_computed") return `SLI ${pct(t.sli)} · burn ${x(t.burn_rate)} · objective ${pct(t.objective)} · ${t.pages ? "paged" : "no page"}`;
   if (e.event_type === "cause_attributed") return `${t.object_kind}/${t.object_name} ${t.field}: ${t.previous_value} → ${t.current_value} · commit ${t.change_event} · ${t.evidence.length} evidence`;
@@ -136,7 +179,7 @@ function noteText(e) {
   return JSON.stringify(t);
 }
 
-function render(d, chain) {
+function render(d, chain, plan) {
   const ev = d.request_path, m = d.metric_path, v = verdict(d);
   const dash = m ? m.error_rate_unfiltered : ev.error_rate_unfiltered;
   const exRows = ev.exclusions.length ? ev.exclusions.map(e => `<tr><td><code>${esc(e.rule)}</code><br><span class="sub">${esc(e.reason)}</span></td>
@@ -167,7 +210,7 @@ function render(d, chain) {
   <section>
     <h2>Exclusion rules: switch one off to see its effect</h2>
     <fieldset class="toggles"><legend class="sub">Rules applied to this view</legend>${toggles}</fieldset>
-    ${d.overridden ? `<p class="override" role="status"><span class="status WATCH">YOUR VIEW</span>You changed the rules for this view only. <code>config/slo.yaml</code> still applies ${d.configured_exclusions.map(r => `<code>${esc(r)}</code>`).join(" ") || "no rules"}.
+    ${d.overridden ? `<p class="override" role="status"><span class="status WATCH">YOUR VIEW</span>You changed the rules for this view only. <code>app/config/slo.yaml</code> still applies ${d.configured_exclusions.map(r => `<code>${esc(r)}</code>`).join(" ") || "no rules"}.
       <button class="link" id="reset">Back to config rules</button></p>` : ""}
     <h2 style="margin-top:16px">Exclusions applied</h2>
     <table><thead><tr><th>Rule</th><th class="num">Requests removed</th><th class="num">Error rate without this rule</th><th class="num">Same, from metrics</th></tr></thead>
@@ -187,6 +230,7 @@ function render(d, chain) {
     ${m ? `<p class="note">Metric evidence: ${m.evidence.map(e => `<code>${esc(e)}</code>`).join(" ")}</p>` : ""}
   </section>
   ${chainCard(chain)}
+  ${planCard(plan)}
   <section>
     <h2>History</h2>
     <div class="row"><button class="primary" id="record">Record this evaluation</button><span class="sub">as sre-demo · writes an <code>indicator_computed</code> event</span></div>
@@ -198,6 +242,14 @@ function render(d, chain) {
     await fetch(`/scenarios/${current}/evaluations`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     refresh();
   };
+  const post = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  document.querySelectorAll("[data-approve]").forEach(b => b.onclick = async () => {
+    const r = await post(`/scenarios/${current}/approvals`, { actor: role(), action_id: b.dataset.approve });
+    if (!r.ok) document.getElementById("plan-error").textContent = (await r.json()).message;
+    refresh();
+  });
+  const rp = document.getElementById("record-plan");
+  if (rp) rp.onclick = async () => { await post(`/scenarios/${current}/plans`, { actor: role() }); refresh(); };
   const attr = document.getElementById("attribute");  // absent when there is no incident
   if (attr) attr.onclick = async () => {
     await fetch(`/scenarios/${current}/attributions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actor: "sre-demo" }) });
@@ -222,13 +274,14 @@ async function loadHistory() {
 async function refresh(focusRule) {
   try {
     const q = chosen[current] ? `?exclusions=${encodeURIComponent(chosen[current].join(","))}` : "";
-    const [r, rc] = await Promise.all([fetch(`/scenarios/${current}/slo${q}`), fetch(`/scenarios/${current}/causal-chain`)]);
-    if (!r.ok) throw new Error((await r.json()).message);
-    if (!rc.ok) throw new Error((await rc.json()).message);
-    const [text, ctext] = [await r.text(), await rc.text()];
-    if (text + ctext !== last) {  // redraw only on change, so keyboard focus and open evidence are kept every 2 s
-      last = text + ctext;
-      render(JSON.parse(text), JSON.parse(ctext));
+    const rs = await Promise.all([fetch(`/scenarios/${current}/slo${q}`), fetch(`/scenarios/${current}/causal-chain`),
+                                  fetch(`/scenarios/${current}/plan`)]);
+    for (const x of rs) if (!x.ok) throw new Error((await x.json()).message);
+    const texts = await Promise.all(rs.map(x => x.text()));
+    const key = texts.join("") + role();
+    if (key !== last) {  // redraw only on change, so keyboard focus and open evidence are kept every 2 s
+      last = key;
+      render(...texts.map(t => JSON.parse(t)));
       if (focusRule) document.querySelector(`input[data-rule="${focusRule}"]`)?.focus();
     }
     await loadHistory();
@@ -251,6 +304,9 @@ function tabs() {
     document.getElementById("main").innerHTML = `<section><p>No scenarios loaded. Run <code>python -m scripts.seed</code>.</p></section>`;
     return;
   }
+  const sel = document.getElementById("role");
+  sel.value = localStorage.getItem("role") || "sre-demo";
+  sel.onchange = () => { localStorage.setItem("role", sel.value); refresh(); };
   current = scenarios[0].id; tabs(); refresh();
   setInterval(refresh, 2000);
 })();

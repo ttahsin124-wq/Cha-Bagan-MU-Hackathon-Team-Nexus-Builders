@@ -5,7 +5,7 @@ __pycache__/
 node_modules/
 data/
 
-# not for the repo: organisers' document, internal AI notes, generated data (recreate with: python -m scripts.seed)
+# not for the repo: organisers' document, internal AI notes, generated data (recreate with: python -m tools.replay)
 docs/problem-statement.md
 CLAUDE.md
 fixtures/synthetic/

@@ -1,4 +1,4 @@
-# CHA-BAGAN OPS AI
+# CHA-BAGAN OPS AI — errata reading: Part I numbers (see docs/spec-decisions.md)
 
 **The incident agent that knows when not to act.**
 
@@ -55,7 +55,7 @@ The team has plenty of data. What it lacks is a system that answers three questi
 | **Honest "I don't know"** | Missing evidence produces `insufficient evidence` and a request for review, never the nearest guess. |
 | **Refusal is a result** | When a human or another controller owns the outcome, the platform holds or refuses and says exactly why. |
 | **Nothing hard-coded** | No scenario outcome, record ID or number like 14.2% is in the code. Judges can rename IDs, reword faults or regenerate the data. |
-| **Configuration, not constants** | SLO targets, windows, ladder thresholds and exclusion rules live in `config/slo.yaml`. |
+| **Configuration, not constants** | SLO targets, windows, ladder thresholds and exclusion rules live in `app/config/slo.yaml`. |
 | **Humans close incidents** | Only after the system has observed a verified recovery. |
 | **Nothing is ever erased** | History is append-only; actions are idempotent (sending the same action twice has one effect). |
 
@@ -71,14 +71,14 @@ The signature features alone do not satisfy the statement; together, all 13 cove
 |---|---|---|---|
 | 1 | Real user impact vs dashboard noise | The true customer error rate, with every exclusion shown and toggleable | ✅ implemented |
 | 2 | Exact causal chain proof | Change → field → signal → failure, every link proven, or "insufficient evidence" | ✅ implemented |
-| 3 | Safety guard chain and refusal card | A fixed safety checklist before any action; a refusal is shown as a first-class decision | ⏳ planned |
+| 3 | Safety guard chain and refusal card | A fixed safety checklist before any action; a refusal is shown as a first-class decision | ✅ implemented |
 | 4 | Cost of waiting vs cost of acting | Budget lost per minute of waiting, against the risk of acting now | ⏳ planned |
 | 5 | GitOps conflict prediction and safe revert | Predicts that GitOps would undo a direct fix; fixes through a revert pull request instead | ⏳ planned |
 | 6 | Targeted human question and memory | One precise question to the right owner; the answer is remembered | ⏳ planned |
 | 7 | Prompt-injection and untrusted-data shield | External text is data, never instructions; attacks are flagged | ⏳ planned |
 | 8 | Blast radius and severity | Who and what is affected, internal vs user-visible errors, retry amplification, SEV level | ⏳ planned |
-| 9 | Safe, idempotent execution with audit | Approved actions run once, replays are recorded, everything is audited | ⏳ planned |
-| 10 | Verify, close, escalate | "Cause removed" and "symptom resolved" checked separately; human closure; escalate, never loop | ⏳ planned |
+| 9 | Safe, idempotent execution with audit | Approved actions run once, replays are recorded, everything is audited | ✅ implemented (simulated cluster) |
+| 10 | Verify, close, escalate | "Cause removed" and "symptom resolved" checked separately; human closure; escalate, never loop | ✅ implemented |
 | 11 | Bounded agent with autonomy levels | Agent acts only through allowed tools, within budgets; kill switch; autonomy L0–L3 | ⏳ planned |
 | 12 | Stays up when things break | Two API instances behind nginx, a separate worker, read-only degraded mode | ⏳ planned |
 | 13 | Telemetry pipeline, self-monitoring and learning | OpenTelemetry ingest, 72-hour SLO evaluation, own alerts, calibration, post-incident review | ⏳ planned |
@@ -112,14 +112,21 @@ commit a41f9c2 → maxConnections 200→20 → Envoy flag UO → upstream_rq_pen
 7. autonomy level
 8. approval
 
-The first guard that blocks stops the chain. The refusal is shown as a prominent card:
+A **refusal** stops the chain; the later guards show "not checked". A **hold** is recorded and the chain goes on, so every reason a human must weigh is listed and a refusal is never hidden behind a hold. Only an approval from an approver role releases holds; nothing releases a refusal. Each action is shown as a card (scenario G, real output):
 
 ```
-Roll back DestinationRule/ledger-service   →   HELD
- ✅ recent human change      no (changed 4 h ago)
- ❌ emergency pattern        commit starts "EMERGENCY-"  → a human owns this
- ⏸ self-heal owner           not checked (chain stopped at the first refusal)
+REFUSED  Set ...connectionPool.tcp.maxConnections on DestinationRule/ledger-service back to 200 (reverts 7c19ad4)
+ ✅ pass         recent human change   last human change 4 h 0 min ago
+ ✅ pass         emergency pattern     no commit matches '^EMERGENCY-'
+ ❌ refuse       self-heal owner       gitops-sync has self-heal on infra/mesh: a live change ... is reverted
+                                       within 30 s and the error rate flaps; change it in Git instead (revert PR)
+ — not checked   sync window … approval   chain stopped at the first refusal
 ```
+
+- The rollback is **field-level**: in A it is held because `rafi.ahmed` changed `maxConnections` 20 min ago, while a later change to `loadBalancer` on the same object is not in the way.
+- In F (`EMERGENCY-` commit 22 min ago) the rollback is HELD with **both** reasons. `platform-demo` approves, and it becomes ALLOWED, recorded as `approval_granted`.
+- Decisions are taken at the end of the observed window, not the wall clock, so the same data always gives the same answer.
+- Emergency pattern, the 30 minutes, autonomy level (L0 kill switch → REFUSED; L1 → HELD; L2/L3), blast-radius limit, approvers, repositories and the ladder live in `app/config/safety.yaml`.
 The card names the blocked action, each guard's status, the owner, the reason and the audit entry. The LLM cannot bypass a guard, approve, or change state. *Scenarios F, G.*
 
 **F4 · Cost of waiting vs cost of acting.** Deterministic: budget lost per minute = burn rate × minutes ÷ budget window. For example:
@@ -144,9 +151,9 @@ The operator chooses the wait window (5 or 10 minutes) and gets a clear act / wa
 
 *Scenarios D, E, N, O.*
 
-**F9 · Safe, idempotent execution with audit (R5).** Actions run in a separate worker, never inside a web request. The action, its outbox row and its history event are saved in one transaction. A second identical submission returns the original result and is recorded as `action_replayed`. The side effect is never applied twice. Validation runs in this order: fields → IDs → idempotency → approval → state → safety chain, and each error has its own code (`APPROVAL_MISSING`, `INVALID_TRANSITION`, `RECENT_HUMAN_CHANGE`). *Scenario F.*
+**F9 · Safe, idempotent execution with audit (R5).** Actions run in a separate worker, never inside a web request. The action, its outbox row and its history event are saved in one transaction. A second identical submission returns the original result and is recorded as `action_replayed`. The side effect is never applied twice. Validation runs in this order: fields → IDs → idempotency → approval → state → safety chain, and each error has its own code: `APPROVAL_MISSING` (names the approver role and the human whose change it is), `INVALID_TRANSITION` (names the current state), or the refusing guard's name (`SELF_HEAL_OWNER`, `AUTONOMY_LEVEL`). Every refusal is recorded as `action_rejected`. *Scenarios F, G.*
 
-**F10 · Verify, close, escalate (R6, R12).** After a fix, it records "cause removed" and "symptom resolved" separately, using the same SLO evaluator plus a hold period. If recovery fails, the incident goes back to planning; if it fails again, it escalates with the full evidence bundle and never loops. Only a human can close an incident, and only after a verified recovery; the closure records the budget consumed. A reopened incident keeps its original closure. *Scenarios H, M.*
+**F10 · Verify, close, escalate (R6, R12).** After a fix, it records "cause removed" (the live config now holds the rollback value) and "symptom resolved" (the SLI after the change meets the objective) separately. Today the after-fix telemetry comes from the simulated cluster and each fixture's `recovery` outcome; a hold period over live telemetry is planned. If recovery fails, the incident goes back to planning; after `max_verify_attempts` (2) it escalates with the full evidence bundle and never loops. Only a human can close an incident, and only after a verified recovery; the closure records the budget consumed. A reopened incident keeps its original closure. *Scenario H (M planned).*
 
 **F11 · Bounded agent with autonomy levels (R15, R16).**
 - **Tools:** the agent works only through typed, allowlisted tools: `query_metrics`, `query_logs`, `get_trace`, `list_changes`, `propose_attribution`, `propose_plan`, `open_revert_pr`.
@@ -202,15 +209,15 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 
 | How we stay correct | Status |
 |---|---|
-| **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ for feature 1 · ⏳ features 2–13 |
+| **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ features 1, 2, 3, 9, 10 · ⏳ F8 severity and later features |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
 | **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D, P |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D and P (58 tests) · ⏳ E–O, Q, R |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H and P (103 tests) · ⏳ E, I–O, Q, R |
 | **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
-| **No hard-coding.** No scenario ID, record ID or result number appears in `core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
-| **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m scripts.make_fixtures <dir> <seed>`, tested |
-| **Abstain instead of guess.** Missing evidence gives "insufficient evidence", which is the correct answer for scenario P. | ⏳ feature 2 |
-| **AI output is checked by code.** Schema, existing evidence IDs, policy; anything wrong is rejected, never acted on. | ⏳ features 2 and 11 |
+| **No hard-coding.** No scenario ID, record ID or result number appears in `app/core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
+| **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m tools.make_fixtures <dir> <seed>`, tested |
+| **Abstain instead of guess.** Missing evidence gives "insufficient evidence", which is the correct answer for scenario P. | ✅ feature 2 |
+| **AI output is checked by code.** Schema, existing evidence IDs, policy; anything wrong is rejected, never acted on. | ⏳ feature 11 (no LLM in the build yet; attribution is rule-based code) |
 | **Measured, not claimed.** Attribution precision and correct-abstention rate are reported from real runs. | ⏳ feature 13 |
 
 ## 6. Build plan
@@ -220,26 +227,38 @@ Priority if time runs short: **F1 → F2 → F3 → F8 → F9 → F10 → F5 →
 | Round (time) | M1 Backend / Data | M2 AI / Policy | M3 Frontend / Storyteller |
 |---|---|---|---|
 | 1 · ~H4 · Is it burning? ✅ | F1 ✅ SLI, exclusions, burn ladder, store, API, rule-toggle endpoint | ✅ Architecture test, scenario A–D tests, CI | ✅ F1 card, rule toggles, README |
-| 2 · ~H8 · What broke? | F8 blast radius and severity; failure-mode classifier | F2 causal chain (LLM + rules), decline path; F7 input wrapping | Evidence drawer with clickable chain links; severity badge |
-| 3 · ~H12 · Safe to act? Tag `v0.1` | F3 safety chain; F9 idempotent actions + outbox + worker; F10 verify and close; F4 calculator | F5 conflict prediction; scenario E–H tests | Refusal card, approve button, cost-of-waiting line, history |
+| 2 · ~H8 · What broke? ✅ | F8 blast radius and severity ⏳; failure-mode classifier ✅ | F2 causal chain ✅ (rules; LLM ⏳), decline path ✅; F7 input wrapping ⏳ | Evidence drawer with clickable chain links; severity badge |
+| 3 · ~H12 · Safe to act? Tag `v0.1` | F3 safety chain ✅; F9 idempotent actions + outbox + worker ✅; F10 verify and close ✅; F4 calculator ⏳ | F5 conflict prediction ⏳; scenario F, G, H tests ✅, E ⏳ | Refusal card, approve button, cost-of-waiting line, history |
 | 4 · ~H16 · Bounded agent | F12 nginx + two API instances, degraded mode | F11 agent loop, budgets, kill switch, faulty model; F7 injection flagging; F6 question | Autonomy switcher, kill switch, trajectory replay, question card |
 | 5 · ~H20 · Production depth | F13 self-telemetry and 3 alerts | F5 revert-PR saga; F6 memory reuse; F13 calibration | Post-incident review view, deck, 3-minute demo |
 
-## 7. Build status (feature 1 in detail)
+## 7. Build status
 
 Every claim is labelled **implemented**, **simulated** or **planned** (Section 14D).
+
+| Feature | Status | Proof |
+|---|---|---|
+| F1 Real user impact | ✅ implemented | `tests/test_feature1.py`, `tests/test_observe.py` |
+| F2 Causal chain | ✅ implemented (rule-based; LLM adapter planned) | `tests/test_feature2.py` (A, C, P, decline path) |
+| F3 Safety chain + approvals | ✅ implemented | `tests/test_feature3.py` (F held, G refused, guard order) |
+| F9 Idempotent execution | ✅ implemented, cluster **simulated** | `tests/test_lifecycle.py` (replay, outbox, worker race, one transaction) |
+| F10 Verify, close, escalate | ✅ implemented, after-fix telemetry **simulated** | `tests/test_lifecycle.py` (A closed, H escalated, reopen) |
+| F4–F8, F11–F13 | ⏳ planned | |
+
+**103 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
+
+### Feature 1 in detail
 
 **Feature 1 is complete.** Implemented and tested:
 - **Dashboard rate and real user error rate side by side**, with a one-sentence answer first: BURNING, WATCH or NOT PAGING, and why.
 - **Three exclusion rules** (canary, rate-limit shed, retry attempt). For each one, the page shows how many requests it removed and the error rate without it.
-- **Rule switches on the page.** Switch a rule off or on and every number recomputes immediately: SLI, burn ladder, budget, and both data paths. This changes only the view; `config/slo.yaml` stays as it is, and a "YOUR VIEW" note with a reset link makes that clear.
+- **Rule switches on the page.** Switch a rule off or on and every number recomputes immediately: SLI, burn ladder, budget, and both data paths. This changes only the view; `app/config/slo.yaml` stays as it is, and a "YOUR VIEW" note with a reset link makes that clear.
 - **Four-tier multi-window burn ladder** (long AND short), with the single-window rate beside it and how much of each window has data.
 - **30-day error budget** used and remaining.
 - **Two independent data paths** (request rows and metric counters), checked to agree.
-- **Defaults live in `config/slo.yaml`.** Changing 99.9% to 99% recomputes from stored data with no re-ingest.
+- **Defaults live in `app/config/slo.yaml`.** Changing 99.9% to 99% recomputes from stored data with no re-ingest.
 - **Append-only history.** Every recorded evaluation is an `indicator_computed` event (including any rule changes), blocked from edits by database triggers, and it survives restarts.
 - **Clear errors for unknown input.** An unknown scenario, service or rule name gets a clear 404 or 422; it is never guessed.
-- **26 automated tests**, run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ## 8. Quick start
 
@@ -252,44 +271,59 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate     Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt            # pinned versions the tests passed with
 
-python -m scripts.seed                      # generate and load fixtures (safe to run twice)
-python -m uvicorn api.main:app --port 8000  # open http://127.0.0.1:8000
+python -m tools.replay                      # generate and load fixtures (safe to run twice)
+python -m uvicorn app.api.main:app --port 8000  # open http://127.0.0.1:8000
+python -m app.worker                        # second terminal: runs submitted actions from the outbox
 python -m pytest -q                         # run the tests
 ```
 
-**Reset demo data:** delete `data/ops.db` and run `python -m scripts.seed` again.
+**Reset demo data:** delete `data/ops.db` and run `python -m tools.replay` again.
 
 ### Configuration
 
 | Setting | Where | Default | What it does |
 |---|---|---|---|
-| `objective` | `config/slo.yaml` | `0.999` | SLO target per service |
-| `window_days` | `config/slo.yaml` | `30` | Error-budget window |
-| `exclusions` | `config/slo.yaml` | `[canary, rate_limited, retry_attempt]` | Which exclusion rules apply; an unknown rule name is rejected |
-| `assume_clean_history` | `config/slo.yaml` | `true` | Whether the missing part of a long window counts as clean traffic (fixtures cover only 5 minutes) |
-| `ladder` | `config/slo.yaml` | 14.4× / 6× / 3× / 1× | The four burn tiers fixed by the statement |
+| `objective` | `app/config/slo.yaml` | `0.999` | SLO target per service |
+| `window_days` | `app/config/slo.yaml` | `30` | Error-budget window |
+| `exclusions` | `app/config/slo.yaml` | `[canary, rate_limited, retry_attempt]` | Which exclusion rules apply; an unknown rule name is rejected |
+| `assume_clean_history` | `app/config/slo.yaml` | `true` | Whether the missing part of a long window counts as clean traffic (fixtures cover only 5 minutes) |
+| `ladder` | `app/config/slo.yaml` | 14.4× / 6× / 3× / 1× | The four burn tiers fixed by the statement |
 | `DB_PATH` | environment | `data/ops.db` | SQLite database file |
-| `SLO_CONFIG` | environment | `config/slo.yaml` | Path to the SLO config |
-| `REASONING_ADAPTER`, `LLM_API_KEY` | `.env` | (planned) | AI adapter choice and key; `.env` is git-ignored and a `.env.example` with placeholder values ships with feature 2 |
+| `SLO_CONFIG` | environment | `app/config/slo.yaml` | Path to the SLO config |
+| `emergency_pattern`, `recent_human_minutes`, `autonomy_level`, `max_auto_blast_radius`, `approvers`, `repositories`, `ladder` | `app/config/safety.yaml` | `^EMERGENCY-`, `30`, `L2`, `1`, `[platform-demo, em-demo]` | The safety chain policy (F3); a broken value is `422 CONFIG_INVALID` with the key to fix |
+| `max_verify_attempts` | `app/config/safety.yaml` | `2` | Failed recoveries before the incident escalates to a human (never loops) |
+| `SAFETY_CONFIG` | environment | `app/config/safety.yaml` | Path to the safety policy |
+| `REASONING_ADAPTER`, `LLM_API_KEY` | `.env` | (planned) | AI adapter choice and key; `.env` is git-ignored and a `.env.example` with placeholder values ships with the LLM adapter |
 
 The config file is read on every request, so edits apply without a restart and without re-ingesting data.
 
 ### External dependencies
 
-- **Feature 1 needs no external service:** no organiser-hosted service, no paid API, no internet connection. Everything runs locally.
+- **What is built needs no external service:** no organiser-hosted service, no paid API, no internet connection. Everything runs locally.
 - **Planned:**
   - one hosted LLM with JSON output (feature 2), with a local Ollama model and a deterministic rules adapter as fallbacks;
   - Docker Compose with PostgreSQL, nginx and an OpenTelemetry Collector (features 12–13).
 
-**Demo roles:** `sre-demo`, `platform-demo`, `payments-owner`, `em-demo`. Feature 1 records actions as `sre-demo`; the role switcher arrives with feature 3.
+**Demo roles:** `sre-demo`, `platform-demo`, `payments-owner`, `em-demo`. The console has a role switcher ("Acting as") and an Approve button on held actions; only `platform-demo` and `em-demo` may approve.
 
 ### 60-second demo of feature 1
 
 1. **Scenario B:** the dashboard shows **14.20%**, but users see **0.70%**. 4,080 canary requests are excluded and named as the reason. Burn 7×, no page.
-2. **Scenario A:** the short window burns at **142×**, but the 1-hour window is only 11.8× (the fixture covers 5 minutes), so the status is WATCH, not PAGE. Set `assume_clean_history: false` in `config/slo.yaml` and the same data pages.
+2. **Scenario A:** the short window burns at **142×**, but the 1-hour window is only 11.8× (the fixture covers 5 minutes), so the status is WATCH, not PAGE. Set `assume_clean_history: false` in `app/config/slo.yaml` and the same data pages.
 3. Change `objective: 0.999` to `0.99`. The page recomputes within 2 seconds, with nothing re-ingested.
 4. **Rule switch:** still on scenario B, switch **canary** off. The real user error rate jumps from 0.70% to 14.20% and the status changes from NOT PAGING to WATCH, so the judge sees exactly what that one rule does. Click **Back to config rules** to undo.
 5. Click **Record this evaluation** and restart the server. The history is still there.
+
+### 60-second demo of features 3, 9 and 10 (scenario F)
+
+The console can plan and approve, but has no execute or close buttons yet, so use the API page at `http://127.0.0.1:8000/docs`, with `python -m app.worker` running.
+
+1. `POST /scenarios/F/plans` → the rollback is **HELD**: an `EMERGENCY-` commit by a human 22 min ago.
+2. `POST /scenarios/F/actions` with `{"actor": "auto-agent", "action_id": "<rollback id from GET /scenarios/F/plan>", "idempotency_key": "revert-ledger-maxconn"}` → **409 `APPROVAL_MISSING`**, naming the approver role and the human.
+3. `POST /scenarios/F/approvals` as `platform-demo`, then send step 2 again → **202**; the worker executes it.
+4. Send the same request a third time → **200 `replayed: true`** with the original outcome; nothing is applied twice.
+5. `POST /scenarios/F/closure` → **409 `NOT_VERIFIED`**. `POST /scenarios/F/verifications` → cause removed, symptom resolved. Closure now succeeds and records the budget consumed.
+6. Scenario H: the same flow fails verification twice and ends **ESCALATED** with an evidence bundle. `GET /history/scenario-H` shows every step.
 
 ## 9. Architecture
 
@@ -299,26 +333,28 @@ The config file is read on every request, so edits apply without a restart and w
 flowchart LR
   subgraph Driving
     UI[Operator console<br/>web/]
-    API[FastAPI<br/>api/main.py]
+    API[FastAPI<br/>app/api/main.py]
   end
-  subgraph Core["Domain core (core/) - no frameworks"]
-    OBS[observe.py<br/>SLI, exclusions, burn ladder]
-    ATT[attribute.py<br/>causal chain - planned]
-    DEC[decide.py<br/>safety chain - planned]
-    LIFE[lifecycle.py<br/>state machine - planned]
+  subgraph Core["Domain core (app/core/) - no frameworks"]
+    OBS[slo/compute.py<br/>SLI, exclusions, burn ladder]
+    ATT[attribution/attribute.py<br/>causal chain]
+    DEC[safety/chain.py<br/>plan + safety chain]
+    LIFE[lifecycle.py<br/>state machine + verify]
     PORTS[ports.py]
   end
-  subgraph Driven["Adapters (adapters/)"]
+  subgraph Driven["Adapters (app/adapters/)"]
     FX[fixtures loader]
     DB[(SQLite store<br/>append-only events)]
-    CFG[config/slo.yaml]
+    CFG[app/config/slo.yaml<br/>app/config/safety.yaml]
     LLM[LLM adapter - planned]
     RULES[rules adapter - planned]
     FAULT[fault adapter - planned]
+    SIM[sim cluster<br/>remediation adapter]
   end
+  WORKER[worker<br/>app/worker/] --> DB
   UI --> API --> OBS
   OBS --> PORTS
-  PORTS -.implemented by.-> FX & DB & CFG & LLM & RULES & FAULT
+  PORTS -.implemented by.-> FX & DB & CFG & SIM & LLM & RULES & FAULT
 ```
 
 **Patterns** (Section 19):
@@ -326,13 +362,13 @@ flowchart LR
 | Pattern | Used for | Status |
 |---|---|---|
 | Strategy | Exclusion rules, chosen by config | ✅ |
-| Ports and Adapters | `ObservationStore`, `AuditStore` ports; SQLite and fixture adapters | ✅ (more ports planned: metrics, logs, traces, change events, reasoning, remediation, notification, clock) |
-| Event Sourcing (append-only) | History and audit; UPDATE and DELETE are blocked by database triggers | ✅ (rebuilding state from events: planned) |
-| Anti-Corruption Layer | Fixture format translated at the boundary (`adapters/fixtures/loader.py`) | ✅ (model output: planned) |
-| Chain of Responsibility | Safety chain (F3) | ⏳ |
-| State | Incident lifecycle | ⏳ |
-| Command + Saga | Remediation (F5, F9) | ⏳ |
-| Transactional Outbox | Action dispatch (F9) | ⏳ |
+| Ports and Adapters | `ObservationStore`, `AuditStore`, `EvidenceStore`, `ActionStore`, `Remediation` ports; SQLite, fixture and simulated-cluster adapters | ✅ (more ports planned: metrics, logs, traces, reasoning, notification, clock) |
+| Event Sourcing (append-only) | History and audit; UPDATE and DELETE are blocked by database triggers; incident state is folded from events (`fold`) | ✅ |
+| Anti-Corruption Layer | Fixture format translated at the boundary (`app/adapters/telemetry/fixture.py`) | ✅ (model output: planned) |
+| Chain of Responsibility | Safety chain (F3): 8 guards in a fixed order, `app/core/safety/chain.py` | ✅ |
+| State | Incident lifecycle, `app/core/lifecycle.py`: `TRANSITIONS` + `require()` → `409 INVALID_TRANSITION` | ✅ |
+| Command | Each action is a stored command with an idempotency key (F9) | ✅ (revert-PR saga, F5: ⏳) |
+| Transactional Outbox | Action + outbox row + event in one transaction; `app/worker/` records each outcome exactly once | ✅ |
 | Circuit Breaker | LLM falls back to rules (F11) | ⏳ |
 
 **Also planned (Section 19):**
@@ -361,8 +397,8 @@ flowchart LR
 
 ### AI component: honest status
 
-- **Today:** feature 1 contains **no AI, by design.** The statement requires SLO arithmetic to be exact, so it is plain code.
-- **The first AI step arrives with feature 2:**
+- **Today:** the build contains **no LLM call yet.** SLO arithmetic, attribution, the safety chain and the lifecycle are plain, deterministic code.
+- **The first AI step (reasoning adapters `llm`, `rules`, `fault`):**
   - **Model:** one hosted LLM with JSON output (name recorded here once chosen), with Ollama and a rules adapter as fallbacks.
   - **Input:** the evidence for one incident (metric series, proxy log lines, trace spans, config diff, commit message), passed as untrusted data.
   - **Output:** a proposed failure mode, causal chain and explanation, as schema-checked JSON citing existing evidence IDs only.
@@ -375,11 +411,11 @@ All data is synthetic. Kolapata Pay, its people and its services are fictional.
 
 | Path | Contents | Status |
 |---|---|---|
-| `fixtures/synthetic/scenario-{A..D}.compact.json` | Request observations (columnar, Appendix A.2 format) plus labelled metric series, 5-minute window, 100 req/s | ✅ generated by `scripts/make_fixtures.py` |
+| `fixtures/synthetic/scenario-{A,B,C,D,F,G,H,P}.compact.json` | Request observations (columnar, Appendix A.2 format) plus labelled metric series, 5-minute window, 100 req/s | ✅ generated by `tools/make_fixtures.py` |
 | `fixtures/synthetic/index.json` | Scenario list and record counts | ✅ |
 | `fixtures/scenario-{A..H}.compact.json` | The organisers' official fixtures | Drop in and re-seed; the seed script prefers them automatically |
-| `evidence` key in scenarios A and C: config changes (`CHG-`), proxy log lines (`LOG-`), trace spans (`SPN-`), plus a signal metric | Evidence for feature 2. B and D have none on purpose, so they answer "insufficient evidence" | ✅ generated |
-| GitOps state | Evidence for features 3–5 | ⏳ planned |
+| `evidence` key in scenarios A, C, F, G, H and P: config changes (`CHG-`), proxy log lines (`LOG-`), trace spans (`SPN-`), plus a signal metric | Evidence for feature 2. B and D have none on purpose; P has gaps on purpose, so it answers "insufficient evidence" | ✅ generated |
+| GitOps state (`controllers`) and `recovery` outcomes after a rollback | Evidence for features 3, 9, 10. H: the prior revision is also broken, so verification fails | ✅ generated |
 
 **Compact format:** `timestamp` is integer seconds after `window.start`. Each `id` is derived as `REQ-` plus the one-based row number, zero-padded to five digits. Timestamps are stored in UTC and shown in BST (UTC+6).
 
@@ -399,6 +435,15 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `GET` | `/history/{entity_id}` | Append-only decision history, e.g. `scenario-B` |
 | `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2: `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, cause, no_incident, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence`. `cause` names object, field, old/new value and commit when supported. A 503 with no Envoy flag is a *genuine upstream error* and is never blamed on a mesh field. When nothing is missing for one link it checks the rest, so `missing` lists every gap (scenario P, blind spot). `no_incident` is set when no window crossed its threshold (B: the canary; C: the rate limiter): nothing is attributed. Read-only |
 | `POST` | `/scenarios/{id}/attributions` | F2: body `{actor}`. Writes `cause_attributed` (with object, field, previous/current value, change event, evidence ids, ruled-out ids) or `cause_declined` (with the reason and `review_requested: true`) to history. `409 NOT_BURNING` when `no_incident` is set |
+| `GET` | `/scenarios/{id}/plan` | F3: `{no_incident, confidence, decided_at, autonomy_level, approvers, ladder, decisions: [{action: {id, level, title, idempotency, reversible, reversibility, blast_radius, blast_scope, ...}, verdict: ALLOWED\|HELD\|REFUSED, reason, guards: [{guard, status: pass\|hold\|refuse\|not checked, reason}]}]}`. Read-only |
+| `POST` | `/scenarios/{id}/plans` | F3: body `{actor}`. Writes `plan_proposed`, then `approval_requested` per HELD action and `action_refused` per REFUSED action. `409 NOT_BURNING` |
+| `POST` | `/scenarios/{id}/approvals` | F3: body `{actor, action_id}`. Writes `approval_granted` and releases the holds. `403 NOT_APPROVER` (role not in `approvers`), `404` unknown action, `409 ACTION_REFUSED` (a refusal cannot be approved), `409 APPROVAL_NOT_NEEDED`; approving again returns `200` with no new event |
+| `GET` | `/scenarios/{id}/incident` | F9/F10: `{state, failed_attempts, verified, last_executed, closures}`, folded from history |
+| `POST` | `/scenarios/{id}/actions` | F9: body `{actor, action_id, idempotency_key}`. Checks in order: fields (422) → ids (404) → idempotency (same key = `200 {replayed: true, outcome}` + `action_replayed`; key used for another action = `409 IDEMPOTENCY_KEY_REUSED`) → approval (`409 APPROVAL_MISSING`, names approvers and the human) → state (`409 INVALID_TRANSITION`) → safety chain (`409` named after the refusing guard, e.g. `SELF_HEAL_OWNER`, `AUTONOMY_LEVEL`). Refusals are recorded as `action_rejected`. Success: `202`, action + outbox row + `action_submitted` in one transaction; the worker writes `action_executed` |
+| `POST` | `/scenarios/{id}/verifications` | F10: body `{actor}`. Records `recovery_verified` or `recovery_failed` with `cause_removed` and `symptom_resolved` separately. A failure returns to PLANNING; after `max_verify_attempts` (safety.yaml) it writes `incident_escalated` with the evidence bundle |
+| `POST` | `/scenarios/{id}/closure` | F10: body `{actor, reason}`. Only after a recorded verification: writes `incident_closed` with recovery and budget consumed. Otherwise `409 NOT_VERIFIED`, recorded as `closure_refused` |
+| `POST` | `/scenarios/{id}/reopen` | F10: body `{actor, reason}` (reason required). RESOLVED → ATTRIBUTING; the earlier closure stays in history |
+| `POST` | `/scenarios/{id}/resume` | F10: a human takes back an ESCALATED incident → PLANNING |
 
 `GET /scenarios/B/slo` (abridged):
 
@@ -436,10 +481,11 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 |---|---|---|
 | 400 / 422 | `VALIDATION` | Missing or invalid field, or an unknown exclusion rule name (e.g. `canry`) |
 | 404 | `NOT_FOUND` | Unknown service, object, commit or incident. Never mapped to a near name |
-| 409 | `APPROVAL_MISSING` | The action needs approval that hasn't been granted (planned) |
-| 409 | `INVALID_TRANSITION` | Not allowed from the incident's current status (planned) |
-| 409 | `RECENT_HUMAN_CHANGE` | Target changed by a named human < 30 min ago (planned) |
-| 200 | (original result) | Replay of an already-applied idempotent action; recorded as `action_replayed` (planned) |
+| 409 | `APPROVAL_MISSING` | The action needs approval that hasn't been granted |
+| 409 | `INVALID_TRANSITION` | Not allowed from the incident's current status (named in the message) |
+| 409 | `SELF_HEAL_OWNER`, `AUTONOMY_LEVEL` | A safety guard refused (a recent human change is a hold, released only by approval) |
+| 409 | `NOT_VERIFIED` | Closure attempted with no recorded verification |
+| 200 | (original result) | Replay of an already-applied idempotent action; recorded as `action_replayed` |
 
 ### Planned (features 2–13)
 
@@ -451,9 +497,6 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `POST` | `/incidents/{id}/plans` | Build a recovery-ladder plan with the safety-chain result and cost of waiting |
 | `POST` | `/incidents/{id}/approvals` | Approve, reject or escalate |
 | `POST` | `/incidents/{id}/questions/{qid}/answer` | Owner answers a clarification question (F6) |
-| `POST` | `/incidents/{id}/actions` | Execute; idempotent by `idempotency_key` |
-| `POST` | `/incidents/{id}/verification` | Record recovery, or return to PLANNING |
-| `POST` | `/incidents/{id}/closure` | Human closure with the budget consumed; refused without verification |
 | `POST` | `/agent/kill-switch` | Drop every incident to autonomy L0 (F11) |
 | `GET` | `/incidents/{id}/trajectory` | Agent steps for replay (F11) |
 | `GET` | `/revisions` | Config revisions with author and message |
@@ -464,8 +507,8 @@ We are a team of three, so the four roles are covered by three people.
 
 | Role | Member | Owns |
 |---|---|---|
-| **Backend / Data** | M1 | `core/` (SLI, burn ladder, severity, safety chain, state machine, idempotency, verify), store, API, Docker Compose, nginx |
-| **AI / Policy** | M2 | `adapters/llm`, rules and fault adapters, causal chain, guardrails, agent loop, trajectory, all scenario tests, architecture test |
+| **Backend / Data** | M1 | `app/core/` (SLI, burn ladder, severity, safety chain, state machine, idempotency, verify), store, API, Docker Compose, nginx |
+| **AI / Policy** | M2 | `app/adapters/reasoning/`, rules and fault adapters, causal chain, guardrails, agent loop, trajectory, all scenario tests, architecture test |
 | **Frontend** | M3 | `web/` operator console, role switcher, evidence drawer, refusal card, approvals |
 | **Storyteller / Presenter** | M3 , all three present | README, ADRs, deck, 3-minute demo; every member explains their own part in Q&A |
 
@@ -478,22 +521,35 @@ We are a team of three, so the four roles are covered by three people.
 ## 14. Repository layout
 
 ```
-core/        pure domain: model.py, observe.py, ports.py, attribute.py   (decide.py, lifecycle.py planned)
-adapters/    config.py, sqlite_store.py, fixtures/loader.py (llm/, rules/, fault/, git_pr/ planned)
-api/         main.py (FastAPI)
-web/         index.html (operator console)
-config/      slo.yaml (objective, window, exclusions, burn ladder)
-scripts/     make_fixtures.py (optional seed), seed.py
-fixtures/    synthetic/ (generated)
-tests/       test_observe.py, test_feature1.py, test_loader.py, test_architecture.py
-.github/     workflows/tests.yml (runs the tests on every push)
-requirements.txt   pinned dependency versions
-docs/        problem-statement.md
+app/
+  core/          pure domain, no framework imports: model.py, ports.py
+    slo/         compute.py (SLI, exclusions, burn ladder, budget)
+    attribution/ attribute.py (causal chain, evidence, decline path)
+    safety/      chain.py (recovery ladder + 8-guard safety chain)
+    lifecycle.py state machine folded from events, verify()
+                 planned: blast/, saga.py, agent/
+  adapters/      config.py, telemetry/fixture.py, store/sqlite.py (events, actions, outbox)
+    remediation/ sim_cluster.py (simulated cluster; idempotent apply)
+                 planned: changes/, reasoning/ (llm, rules, fault), remediation/git_pr, clock.py, notify.py
+  api/           main.py (FastAPI, IncidentCommand driving adapter)
+  config/        slo.yaml, safety.yaml
+  worker/        runner.py, __main__.py (outbox consumer; agent runner planned)
+web/             index.html (operator console)
+tools/           make_fixtures.py, replay.py (fixtures -> store)
+fixtures/        synthetic/ (generated)
+tests/           unit, feature and architecture tests
+infra/           planned: docker-compose (postgres, otel-collector, prometheus, loki, tempo, haproxy, api x2, worker)
+.github/         workflows/tests.yml (runs the tests on every push)
+requirements.txt pinned dependency versions
+docs/            problem-statement.md, spec-decisions.md   planned: adr/, c4/
 ```
 
 ## 15. Known limitations
 
-- **No AI yet:** only feature 1 is built, and it is deterministic by design. The required AI step arrives with feature 2 (see section 10).
+- **No LLM yet:** every decision today is deterministic code. The reasoning adapters and the bounded agent are next (see section 10).
+- **Simulated cluster:** actions change a simulated cluster, and the indicator after a fix comes from each fixture's `recovery` outcome. No real Kubernetes API is called.
+- **Worker is a separate process:** run `python -m app.worker`, or submitted actions stay pending.
+- **Execute, verify and close are API-only for now:** the console can plan and approve; actions, verification and closure go through `/docs`.
 - **Short fixtures:** fixtures cover 5 minutes, so long burn windows are mostly empty. `assume_clean_history: true` treats the missing time as clean traffic at the observed rate (errata #5). This is shown on screen, not hidden.
 - **Error budget:** assumes the observed request rate holds for the whole 30-day window.
 - **Storage:** SQLite stands in for PostgreSQL until the Docker Compose stack is added.

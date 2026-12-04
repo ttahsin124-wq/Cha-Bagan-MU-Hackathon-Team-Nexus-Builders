@@ -5,10 +5,10 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from adapters.config import load_policy
+from app.adapters.config import load_policy
 from tests.test_feature1 import CONFIG
-from core.model import Request
-from core.observe import evaluate
+from app.core.model import Request
+from app.core.slo.compute import evaluate
 
 START = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)  # 02:00 BST
 END = START + timedelta(minutes=5)

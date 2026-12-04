@@ -1,4 +1,4 @@
-"""Reads config/slo.yaml into core.model.SloPolicy.
+"""Reads app/config/slo.yaml into app.core.model.SloPolicy.
 
 Judges edit this file live, so every mistake becomes a clear ValueError (shown on the page as
 CONFIG_INVALID). Only a service that is not in the file raises KeyError (shown as NOT_FOUND).
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from core.model import SloPolicy, Tier
+from app.core.model import SafetyPolicy, SloPolicy, Tier
 
 _UNITS = {"m": 60, "h": 3600, "d": 86400}
 
@@ -29,13 +29,17 @@ def _number(value, where: str) -> float:
         raise ValueError(f"{where} must be a number (got {value!r})") from None
 
 
-def load_policy(service: str, path: str | Path = "config/slo.yaml") -> SloPolicy:
+def _yaml(path) -> object:
     try:
-        cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     except yaml.YAMLError as e:
         mark = getattr(e, "problem_mark", None)
         where = f" near line {mark.line + 1}" if mark else ""
         raise ValueError(f"the file is not valid YAML{where}; check indentation and colons") from None
+
+
+def load_policy(service: str, path: str | Path = "app/config/slo.yaml") -> SloPolicy:
+    cfg = _yaml(path)
     if not isinstance(cfg, dict) or not isinstance(cfg.get("services"), dict):
         raise ValueError("the file needs a 'services:' section")
     if service not in cfg["services"]:
@@ -77,3 +81,45 @@ def load_policy(service: str, path: str | Path = "config/slo.yaml") -> SloPolicy
 
     return SloPolicy(service=service, objective=objective, window_days=int(window_days),
                      exclusions=tuple(str(e) for e in exclusions), tiers=tuple(tiers), assume_clean_history=clean)
+
+
+LEVELS = ("L0", "L1", "L2", "L3")
+
+
+def load_safety(path: str | Path = "app/config/safety.yaml") -> SafetyPolicy:
+    """app/config/safety.yaml -> SafetyPolicy. Every mistake is a ValueError naming the key to fix."""
+    cfg = _yaml(path)
+    if not isinstance(cfg, dict):
+        raise ValueError("the file needs the safety keys, e.g. emergency_pattern: \"^EMERGENCY-\"")
+
+    def need(key, kind, example):
+        v = cfg.get(key)
+        if v is None or not isinstance(v, kind) or isinstance(v, bool) and kind is not bool:
+            raise ValueError(f"{key} must be set, e.g. {key}: {example} (got {v!r})")
+        return v
+
+    for key in ("emergency_pattern", "automation_principals"):
+        try:
+            re.compile(need(key, str, '"^EMERGENCY-"'))
+        except re.error as e:
+            raise ValueError(f"{key} is not a valid regular expression: {e}") from None
+    minutes, radius = need("recent_human_minutes", int, 30), need("max_auto_blast_radius", int, 1)
+    if minutes <= 0 or radius < 0:
+        raise ValueError("recent_human_minutes must be greater than 0 and max_auto_blast_radius at least 0")
+    level = need("autonomy_level", str, "L2")
+    if level not in LEVELS:
+        raise ValueError(f"autonomy_level must be one of {', '.join(LEVELS)} (got {level!r})")
+    approvers = need("approvers", list, "[platform-demo, em-demo]")
+    repos = need("repositories", dict, "{infra/mesh: [DestinationRule]}")
+    if not all(isinstance(k, list) for k in repos.values()):
+        raise ValueError("each repository needs a list of object kinds, e.g. infra/mesh: [DestinationRule]")
+    ladder = need("ladder", list, "[retry, refresh, circuit-break, fall back, roll back, quarantine, escalate]")
+    missing = {"roll back", "escalate"} - set(ladder)  # the levels the planner proposes
+    if missing:
+        raise ValueError(f"ladder must include {', '.join(sorted(missing))}")
+    attempts = cfg.get("max_verify_attempts", 2)
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
+        raise ValueError(f"max_verify_attempts must be a whole number of at least 1, e.g. 2 (got {attempts!r})")
+    return SafetyPolicy(cfg["emergency_pattern"], minutes, cfg["automation_principals"], level, radius,
+                        {r: tuple(map(str, k)) for r, k in repos.items()}, tuple(map(str, ladder)),
+                        tuple(map(str, approvers)), attempts)
