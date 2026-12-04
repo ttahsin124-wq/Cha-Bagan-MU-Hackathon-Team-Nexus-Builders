@@ -69,7 +69,7 @@ The signature features alone do not satisfy the statement; together, all 13 cove
 
 | # | Feature | In one line | Status |
 |---|---|---|---|
-| 1 | Real user impact vs dashboard noise | The true customer error rate, with every exclusion shown and toggleable | ✅ implemented (rule toggle in the UI: planned) |
+| 1 | Real user impact vs dashboard noise | The true customer error rate, with every exclusion shown and toggleable | ✅ implemented |
 | 2 | Exact causal chain proof | Change → field → signal → failure, every link proven, or "insufficient evidence" | ⏳ planned |
 | 3 | Safety guard chain and refusal card | A fixed safety checklist before any action; a refusal is shown as a first-class decision | ⏳ planned |
 | 4 | Cost of waiting vs cost of acting | Budget lost per minute of waiting, against the risk of acting now | ⏳ planned |
@@ -205,10 +205,10 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 | **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ for feature 1 · ⏳ features 2–13 |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
 | **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D (21 tests) · ⏳ E–R |
-| **Tests run automatically on every push** (CI). | ⏳ planned |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D (26 tests) · ⏳ E–R |
+| **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
 | **No hard-coding.** No scenario ID, record ID or result number appears in `core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
-| **Regenerate data with a different seed** to prove nothing is memorised. | ⏳ planned (the generator's seed is fixed today) |
+| **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m scripts.make_fixtures <dir> <seed>`, tested |
 | **Abstain instead of guess.** Missing evidence gives "insufficient evidence", which is the correct answer for scenario P. | ⏳ feature 2 |
 | **AI output is checked by code.** Schema, existing evidence IDs, policy; anything wrong is rejected, never acted on. | ⏳ features 2 and 11 |
 | **Measured, not claimed.** Attribution precision and correct-abstention rate are reported from real runs. | ⏳ feature 13 |
@@ -219,7 +219,7 @@ Priority if time runs short: **F1 → F2 → F3 → F8 → F9 → F10 → F5 →
 
 | Round (time) | M1 Backend / Data | M2 AI / Policy | M3 Frontend / Storyteller |
 |---|---|---|---|
-| 1 · ~H4 · Is it burning? | F1 ✅ SLI, exclusions, burn ladder, store, API; rule-toggle endpoint | Architecture test, scenario A–D tests | F1 card ✅, rule toggles, README |
+| 1 · ~H4 · Is it burning? ✅ | F1 ✅ SLI, exclusions, burn ladder, store, API, rule-toggle endpoint | ✅ Architecture test, scenario A–D tests, CI | ✅ F1 card, rule toggles, README |
 | 2 · ~H8 · What broke? | F8 blast radius and severity; failure-mode classifier | F2 causal chain (LLM + rules), decline path; F7 input wrapping | Evidence drawer with clickable chain links; severity badge |
 | 3 · ~H12 · Safe to act? Tag `v0.1` | F3 safety chain; F9 idempotent actions + outbox + worker; F10 verify and close; F4 calculator | F5 conflict prediction; scenario E–H tests | Refusal card, approve button, cost-of-waiting line, history |
 | 4 · ~H16 · Bounded agent | F12 nginx + two API instances, degraded mode | F11 agent loop, budgets, kill switch, faulty model; F7 injection flagging; F6 question | Autonomy switcher, kill switch, trajectory replay, question card |
@@ -229,17 +229,17 @@ Priority if time runs short: **F1 → F2 → F3 → F8 → F9 → F10 → F5 →
 
 Every claim is labelled **implemented**, **simulated** or **planned** (Section 14D).
 
-**Implemented:**
-- User-visible SLI with three configurable exclusions. For each rule, the page shows how many requests it removed and the error rate without that rule.
-- Four-tier multi-window burn ladder (long AND short), with the single-window rate beside it.
-- 30-day error budget used and remaining.
-- The same answer from two independent data paths (request rows and metric counters), checked to agree.
-- The objective lives in `config/slo.yaml`. Changing 99.9% to 99% recomputes from stored data with no re-ingest.
-- Every recorded evaluation is an append-only `indicator_computed` event that survives restarts.
-- 21 automated tests, including an architecture test that fails the build if the domain core imports a framework.
-
-**Planned for feature 1:**
-- Rule toggles in the UI (today the rules are changed in `config/slo.yaml`).
+**Feature 1 is complete.** Implemented and tested:
+- **Dashboard rate and real user error rate side by side**, with a one-sentence answer first: BURNING, WATCH or NOT PAGING, and why.
+- **Three exclusion rules** (canary, rate-limit shed, retry attempt). For each one, the page shows how many requests it removed and the error rate without it.
+- **Rule switches on the page.** Switch a rule off or on and every number recomputes immediately: SLI, burn ladder, budget, and both data paths. This changes only the view; `config/slo.yaml` stays as it is, and a "YOUR VIEW" note with a reset link makes that clear.
+- **Four-tier multi-window burn ladder** (long AND short), with the single-window rate beside it and how much of each window has data.
+- **30-day error budget** used and remaining.
+- **Two independent data paths** (request rows and metric counters), checked to agree.
+- **Defaults live in `config/slo.yaml`.** Changing 99.9% to 99% recomputes from stored data with no re-ingest.
+- **Append-only history.** Every recorded evaluation is an `indicator_computed` event (including any rule changes), blocked from edits by database triggers, and it survives restarts.
+- **Clear errors for unknown input.** An unknown scenario, service or rule name gets a clear 404 or 422; it is never guessed.
+- **26 automated tests**, run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ## 8. Quick start
 
@@ -250,7 +250,7 @@ git clone https://github.com/ttahsin124-wq/Cha-Bagan-MU-Hackathon-Team-Nexus-Bui
 cd Cha-Bagan-MU-Hackathon-Team-Nexus-Builders
 python -m venv .venv
 # Windows: .venv\Scripts\activate     Linux/macOS: source .venv/bin/activate
-pip install pytest pyyaml fastapi "uvicorn[standard]" httpx
+pip install -r requirements.txt            # pinned versions the tests passed with
 
 python -m scripts.seed                      # generate and load fixtures (safe to run twice)
 python -m uvicorn api.main:app --port 8000  # open http://127.0.0.1:8000
@@ -288,7 +288,8 @@ The config file is read on every request, so edits apply without a restart and w
 1. **Scenario B:** the dashboard shows **14.20%**, but users see **0.70%**. 4,080 canary requests are excluded and named as the reason. Burn 7×, no page.
 2. **Scenario A:** the short window burns at **142×**, but the 1-hour window is only 11.8× (the fixture covers 5 minutes), so the status is WATCH, not PAGE. Set `assume_clean_history: false` in `config/slo.yaml` and the same data pages.
 3. Change `objective: 0.999` to `0.99`. The page recomputes within 2 seconds, with nothing re-ingested.
-4. Click **Record this evaluation** and restart the server. The history is still there.
+4. **Rule switch:** still on scenario B, switch **canary** off. The real user error rate jumps from 0.70% to 14.20% and the status changes from NOT PAGING to WATCH, so the judge sees exactly what that one rule does. Click **Back to config rules** to undo.
+5. Click **Record this evaluation** and restart the server. The history is still there.
 
 ## 9. Architecture
 
@@ -392,7 +393,8 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `GET` | `/health` | Liveness and loaded scenario count |
 | `GET` | `/scenarios` | `[{id, title, start, end}]` |
 | `GET` | `/scenarios/{id}/slo?service=payments-api` | Indicator, exclusions, ladder, budget, both data paths |
-| `POST` | `/scenarios/{id}/evaluations` | Body `{"actor": "sre-demo"}`. Records an `indicator_computed` event. Returns `201 {event, evaluation}` |
+| `GET` | `/scenarios/{id}/slo?exclusions=rate_limited,retry_attempt` | Same, with the viewer's rule choice (comma-separated; empty = no rules). View only: the config file is never changed |
+| `POST` | `/scenarios/{id}/evaluations` | Body `{"actor": "sre-demo", "exclusions": [...]}` (`exclusions` optional; omit to use the config). Records an `indicator_computed` event. Returns `201 {event, evaluation}` |
 | `GET` | `/history/{entity_id}` | Append-only decision history, e.g. `scenario-B` |
 
 `GET /scenarios/B/slo` (abridged):
@@ -414,7 +416,10 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
     ]
   },
   "metric_path": {"error_rate": 0.00698, "error_rate_unfiltered": 0.14203, "evidence": ["MET-001", "MET-002", "MET-003", "MET-004"]},
-  "paths_agree": true
+  "paths_agree": true,
+  "available_exclusions": [{"rule": "canary", "reason": "active canary route (is_canary)", "applied": true}],
+  "configured_exclusions": ["canary", "rate_limited", "retry_attempt"],
+  "overridden": false
 }
 ```
 
@@ -426,7 +431,7 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 
 | Status | `error` | When |
 |---|---|---|
-| 400 / 422 | `VALIDATION` | Missing or invalid field |
+| 400 / 422 | `VALIDATION` | Missing or invalid field, or an unknown exclusion rule name (e.g. `canry`) |
 | 404 | `NOT_FOUND` | Unknown service, object, commit or incident. Never mapped to a near name |
 | 409 | `APPROVAL_MISSING` | The action needs approval that hasn't been granted (planned) |
 | 409 | `INVALID_TRANSITION` | Not allowed from the incident's current status (planned) |
@@ -437,7 +442,6 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/scenarios/{id}/slo?exclude=canary,...` | Rule toggle for F1 (override for viewing; config is unchanged) |
 | `GET` | `/services` | Service directory, owners, edge-path membership |
 | `GET` | `/incidents`, `/incidents/{id}` | Incident list and detail: indicator, causal chain, evidence, plan, history |
 | `POST` | `/incidents/{id}/attribution` | Confirm, correct or decline an attribution |
@@ -476,9 +480,11 @@ adapters/    config.py, sqlite_store.py, fixtures/loader.py (llm/, rules/, fault
 api/         main.py (FastAPI)
 web/         index.html (operator console)
 config/      slo.yaml (objective, window, exclusions, burn ladder)
-scripts/     make_fixtures.py, seed.py
+scripts/     make_fixtures.py (optional seed), seed.py
 fixtures/    synthetic/ (generated)
 tests/       test_observe.py, test_feature1.py, test_loader.py, test_architecture.py
+.github/     workflows/tests.yml (runs the tests on every push)
+requirements.txt   pinned dependency versions
 docs/        problem-statement.md
 ```
 
