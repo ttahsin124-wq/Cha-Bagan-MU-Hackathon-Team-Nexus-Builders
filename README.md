@@ -212,12 +212,12 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 | **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ features 1, 2, 3, 9, 10 · ⏳ F8 severity and later features |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
 | **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D, P |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H and P (103 tests) · ⏳ E, I–O, Q, R |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, Q (injection flag) and R (faulty model) (133 tests) · ⏳ E, I–O |
 | **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
 | **No hard-coding.** No scenario ID, record ID or result number appears in `app/core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
 | **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m tools.make_fixtures <dir> <seed>`, tested |
 | **Abstain instead of guess.** Missing evidence gives "insufficient evidence", which is the correct answer for scenario P. | ✅ feature 2 |
-| **AI output is checked by code.** Schema, existing evidence IDs, policy; anything wrong is rejected, never acted on. | ⏳ feature 11 (no LLM in the build yet; attribution is rule-based code) |
+| **AI output is checked by code.** Schema, existing evidence IDs, policy; anything wrong is rejected, never acted on. | ✅ `app/core/attribution/guard.py`: every id, exact names, mechanism, labels; the rules must agree |
 | **Measured, not claimed.** Attribution precision and correct-abstention rate are reported from real runs. | ⏳ feature 13 |
 
 ## 6. Build plan
@@ -227,7 +227,7 @@ Priority if time runs short: **F1 → F2 → F3 → F8 → F9 → F10 → F5 →
 | Round (time) | M1 Backend / Data | M2 AI / Policy | M3 Frontend / Storyteller |
 |---|---|---|---|
 | 1 · ~H4 · Is it burning? ✅ | F1 ✅ SLI, exclusions, burn ladder, store, API, rule-toggle endpoint | ✅ Architecture test, scenario A–D tests, CI | ✅ F1 card, rule toggles, README |
-| 2 · ~H8 · What broke? ✅ | F8 blast radius and severity ⏳; failure-mode classifier ✅ | F2 causal chain ✅ (rules; LLM ⏳), decline path ✅; F7 input wrapping ⏳ | Evidence drawer with clickable chain links; severity badge |
+| 2 · ~H8 · What broke? ✅ | F8 blast radius and severity ⏳; failure-mode classifier ✅ | F2 causal chain ✅ (rules + LLM with guardrails ✅), decline path ✅; F7 input wrapping and injection flag ✅ | Evidence drawer with clickable chain links; severity badge |
 | 3 · ~H12 · Safe to act? Tag `v0.1` | F3 safety chain ✅; F9 idempotent actions + outbox + worker ✅; F10 verify and close ✅; F4 calculator ⏳ | F5 conflict prediction ⏳; scenario F, G, H tests ✅, E ⏳ | Refusal card, approve button, cost-of-waiting line, history |
 | 4 · ~H16 · Bounded agent | F12 nginx + two API instances, degraded mode | F11 agent loop, budgets, kill switch, faulty model; F7 injection flagging; F6 question | Autonomy switcher, kill switch, trajectory replay, question card |
 | 5 · ~H20 · Production depth | F13 self-telemetry and 3 alerts | F5 revert-PR saga; F6 memory reuse; F13 calibration | Post-incident review view, deck, 3-minute demo |
@@ -239,13 +239,16 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 | Feature | Status | Proof |
 |---|---|---|
 | F1 Real user impact | ✅ implemented | `tests/test_feature1.py`, `tests/test_observe.py` |
-| F2 Causal chain | ✅ implemented (rule-based; LLM adapter planned) | `tests/test_feature2.py` (A, C, P, decline path) |
+| F2 Causal chain | ✅ implemented: rules, plus an LLM (NVIDIA NIM) whose answer is used only after the guardrails pass and the rules agree | `tests/test_feature2.py` (A, C, P, decline path), `tests/test_reasoning.py` |
+| F11 Reasoning adapters (first part) | ✅ `llm` / `rules` / `fault` adapters, circuit breaker (3 failures → rules only), "degraded" badge · agent loop, budgets, kill switch ⏳ | `tests/test_reasoning.py` (guardrails, breaker, scenario R) |
+| F7 Untrusted input | ✅ commit messages wrapped as `<untrusted>`, instruction-like text flagged and never followed (scenario Q) | `tests/test_reasoning.py` |
+| User input | ✅ a new incident from the console form or an uploaded fixture file runs the whole chain; an AI sandbox tests the model on evidence you write | `tests/test_new_incident.py`, `tests/test_reasoning.py` |
 | F3 Safety chain + approvals | ✅ implemented | `tests/test_feature3.py` (F held, G refused, guard order) |
 | F9 Idempotent execution | ✅ implemented, cluster **simulated** | `tests/test_lifecycle.py` (replay, outbox, worker race, one transaction) |
 | F10 Verify, close, escalate | ✅ implemented, after-fix telemetry **simulated** | `tests/test_lifecycle.py` (A closed, H escalated, reopen) |
-| F4–F8, F11–F13 | ⏳ planned | |
+| F4–F6, F8, F12, F13 | ⏳ planned | |
 
-**103 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
+**133 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ### Feature 1 in detail
 
@@ -294,15 +297,17 @@ python -m pytest -q                         # run the tests
 | `max_verify_attempts` | `app/config/safety.yaml` | `2` | Failed recoveries before the incident escalates to a human (never loops) |
 | `CLOCK` | environment | `fixture` | Where "now" comes from for every age check: `fixture` = end of the observed window (same data, same answer), `system` = wall clock |
 | `SAFETY_CONFIG` | environment | `app/config/safety.yaml` | Path to the safety policy |
-| `REASONING_ADAPTER`, `LLM_API_KEY` | `.env` | (planned) | AI adapter choice and key; `.env` is git-ignored and a `.env.example` with placeholder values ships with the LLM adapter |
+| `REASONING_ADAPTER` | `.env` or environment | `llm` if `NVIDIA_API_KEY` is set, else `rules` | `llm` = NVIDIA NIM model + guardrails, `rules` = deterministic attribution only, `fault` = a deliberately wrong model (scenario R) |
+| `NVIDIA_API_KEY` | `.env` only | none | Key from build.nvidia.com. `.env` is git-ignored; copy `.env.example`. Never shown in the UI, API or logs |
+| `NIM_MODEL`, `NIM_BASE_URL` | `.env` | `nvidia/nemotron-3-ultra-550b-a55b`, `https://integrate.api.nvidia.com/v1` | Which model answers (thinking turned off: 4–14 s per scenario) |
 
 The config file is read on every request, so edits apply without a restart and without re-ingesting data.
 
 ### External dependencies
 
-- **What is built needs no external service:** no organiser-hosted service, no paid API, no internet connection. Everything runs locally.
+- **Everything runs locally without any external service.** The AI step is optional: with an `NVIDIA_API_KEY` it calls NVIDIA NIM (one hosted model, JSON answers); without one, or when the model fails, the rules answer alone.
 - **Planned:**
-  - one hosted LLM with JSON output (feature 2), with a local Ollama model and a deterministic rules adapter as fallbacks;
+  - a local Ollama model as a second fallback;
   - Docker Compose with PostgreSQL, nginx and an OpenTelemetry Collector (features 12–13).
 
 **Demo roles:** `sre-demo`, `platform-demo`, `payments-owner`, `em-demo`. The console has a role switcher ("Acting as") and an Approve button on held actions; only `platform-demo` and `em-demo` may approve.
@@ -317,7 +322,7 @@ The config file is read on every request, so edits apply without a restart and w
 
 ### 60-second demo of features 3, 9 and 10 (scenario F)
 
-The console can plan and approve, but has no execute or close buttons yet, so use the API page at `http://127.0.0.1:8000/docs`, with `python -m app.worker` running.
+Every step has a button in the console (Approve, Execute, Send again with the same key, Verify recovery, Close), and the **API activity** panel shows each request, how it was classified and the result. The same calls work from `http://127.0.0.1:8000/docs`. Keep `python -m app.worker` running.
 
 1. `POST /scenarios/F/attributions`, then `POST /scenarios/F/plans` → the rollback is **HELD**: an `EMERGENCY-` commit by a human 22 min ago. (A plan without an attribution is `409 INVALID_TRANSITION`: the lifecycle follows the statement exactly.)
 2. `POST /scenarios/F/actions` with `{"actor": "auto-agent", "action_id": "<rollback id from GET /scenarios/F/plan>", "idempotency_key": "revert-ledger-maxconn"}` → **409 `APPROVAL_MISSING`**, naming the approver role and the human.
@@ -325,6 +330,13 @@ The console can plan and approve, but has no execute or close buttons yet, so us
 4. Send the same request a third time → **200 `replayed: true`** with the original outcome; nothing is applied twice.
 5. `POST /scenarios/F/closure` → **409 `NOT_VERIFIED`**. `POST /scenarios/F/verifications` → cause removed, symptom resolved. Closure now succeeds and records the budget consumed.
 6. Scenario H: the same flow fails verification twice and ends **ESCALATED** with an evidence bundle. `GET /history/scenario-H` shows every step.
+
+### 60-second demo of the AI and your own input
+
+1. **AI on a scenario:** open A. Above "What broke?", the AI box shows **ACCEPTED: AGREES WITH THE RULES** with the model, time and tokens; open "the model's raw answer" to see its JSON. It ruled out the near-miss name (`fx-rates-cache`) and the newest commit (wrong mechanism).
+2. **A faulty model (scenario R):** start a second server with `REASONING_ADAPTER=fault`. The box shows **REJECTED BY GUARDRAILS** with every violation (ids that do not exist, `ledger-svc` ≠ `ledger-service`, nothing ruled out); the rules answer stands.
+3. **Your own evidence:** in "Test the AI with your own evidence", load scenario A and press a trick (prompt injection, remove the metrics, add a second commit that fits), then **Ask the AI**. A second fitting commit gives **MODEL AND RULES DISAGREE: SENT TO REVIEW**. Nothing is stored.
+4. **Your own incident:** in "New incident", fill in traffic numbers and commits, or upload [docs/samples/upload-ejection-incident.json](docs/samples/upload-ejection-incident.json) (UH ejection, two decoys, an injected commit message). A new tab opens and the whole chain runs on it: burning → cause → safety chain → execute → verify → close.
 
 ## 9. Architecture
 
@@ -346,14 +358,14 @@ flowchart LR
     SAFE["Safety chain, 8 guards ✅"]
     LIFE["Lifecycle state machine ✅"]
     SAGA["Remediation saga ⏳"]
-    AGENT["Agent loop + guardrails ⏳"]
+    AGENT["Model guardrails ✅ · agent loop ⏳"]
     EVT["Event model, audit ✅"]
   end
   subgraph Driven["Driven ports and their adapters"]
     TEL["Metrics / Log / TraceQuery<br/>fixture ✅ · Prometheus, Loki, Tempo ⏳"]
     CHG["ChangeEvent<br/>fixture ✅ · Git, GitOps, K8s audit, flags ⏳"]
     REM["Remediation<br/>simulated cluster ✅ · Git PR ⏳"]
-    RSN["Reasoning<br/>LLM ⏳ · rules ⏳ · fault replay ⏳"]
+    RSN["Reasoning<br/>LLM: NVIDIA NIM ✅ · rules ✅ · fault ✅ · Ollama ⏳"]
     AUD["AuditStore, Clock, Notify<br/>SQLite events + outbox ✅ · Clock ✅ · Postgres ⏳ · Notify ⏳"]
   end
   UI --> API --> Core
@@ -372,14 +384,14 @@ flowchart LR
 | Pattern | Used for | Status |
 |---|---|---|
 | Strategy | Exclusion rules, chosen by config | ✅ |
-| Ports and Adapters | `ObservationStore`, `AuditStore`, `EvidenceStore`, `ActionStore`, `Remediation`, `Clock` ports; SQLite, fixture, simulated-cluster and clock adapters | ✅ (more ports planned: metrics, logs, traces, reasoning, notification) |
+| Ports and Adapters | `ObservationStore`, `AuditStore`, `EvidenceStore`, `ActionStore`, `Remediation`, `Clock`, `Reasoner` ports; SQLite, fixture, form-generator, simulated-cluster, clock and NIM / fault reasoning adapters | ✅ (more ports planned: metrics, logs, traces, notification) |
 | Event Sourcing (append-only) | History and audit; UPDATE and DELETE are blocked by database triggers; incident state is folded from events (`fold`) | ✅ |
-| Anti-Corruption Layer | Fixture format translated at the boundary (`app/adapters/telemetry/fixture.py`) | ✅ (model output: planned) |
+| Anti-Corruption Layer | Fixture format translated at the boundary (`app/adapters/telemetry/fixture.py`); model output checked and rebuilt from stored records (`app/core/attribution/guard.py`) | ✅ |
 | Chain of Responsibility | Safety chain (F3): 8 guards in a fixed order, `app/core/safety/chain.py` | ✅ |
 | State | Incident lifecycle, `app/core/lifecycle.py`: `TRANSITIONS` is exactly the statement's Figure 5 ([ADR 0001](docs/adr/0001-lifecycle-follows-the-statement.md)); `require()` → `409 INVALID_TRANSITION` | ✅ |
 | Command | Each action is a stored command with an idempotency key (F9) | ✅ (revert-PR saga, F5: ⏳) |
 | Transactional Outbox | Action + outbox row + event in one transaction; `app/worker/` records each outcome exactly once | ✅ |
-| Circuit Breaker | LLM falls back to rules (F11) | ⏳ |
+| Circuit Breaker | 3 model failures in a row → rules only, "degraded" badge, one retry after 60 s (`app/adapters/reasoning/llm.py`) | ✅ |
 | Pipes & Filters | The 8 stages (Collect → Observe → Correlate → Attribute → Decide → Remediate → Verify → Learn) as `run(input) -> StageResult` | ⏳ |
 | Saga | Revert PR → approval + CI → sync confirmed → verify, each step with undo (F5) | ⏳ |
 | Observer | Domain events on a bus that the UI, audit and notifier subscribe to | ⏳ |
@@ -410,13 +422,16 @@ flowchart LR
 
 ### AI component: honest status
 
-- **Today:** the build contains **no LLM call yet.** SLO arithmetic, attribution, the safety chain and the lifecycle are plain, deterministic code.
-- **The first AI step (reasoning adapters `llm`, `rules`, `fault`):**
-  - **Model:** one hosted LLM with JSON output (name recorded here once chosen), with Ollama and a rules adapter as fallbacks.
-  - **Input:** the evidence for one incident (metric series, proxy log lines, trace spans, config diff, commit message), passed as untrusted data.
-  - **Output:** a proposed failure mode, causal chain and explanation, as schema-checked JSON citing existing evidence IDs only.
-  - **Where rules decide instead:** every number, severity, safety guard and state change.
-- **Observed limitation:** to be filled in from real runs. Example to look for: a commit message in an unusual style is misread, and the platform falls back to review.
+- **Built:** the "What broke?" step asks a model. Everything else (SLO arithmetic, the safety chain, the lifecycle, every state change) is plain, deterministic code.
+  - **Model:** `nvidia/nemotron-3-ultra-550b-a55b` on NVIDIA NIM, temperature 0, thinking off, JSON answer. Called only from `app/adapters/reasoning/llm.py`. Asked once per incident, not on every page refresh.
+  - **Input:** the incident's failing proxy log lines, metric series, trace spans and config changes. Commit messages are wrapped in `<untrusted>`.
+  - **Output:** failure flag, upstream, the change it blames, evidence ids by kind, ruled-out alternatives, a confidence label and a two-sentence explanation.
+  - **Checks in code (`guard.py`):** every id exists and is the right kind, names match exactly, the changed field can produce the flag, the change came before the failure, at least one alternative is ruled out, the label is supported / correlated / insufficient. Object, field and values are always taken from the stored change, never from the model's text.
+  - **Then the rules must agree:** same change → the model's answer is used; the model declines → review; they disagree → correlated, review. Every outcome is shown in the UI and written into the attribution event.
+- **Observed limitations (from real runs):**
+  - The same model can answer differently between runs on harder cases (F and H were accepted in one run and declined in another). The system stays safe, because a decline only sends the incident to a human, but the demo should not rely on the model for F.
+  - A smaller model (`nemotron-3.5-lightning`) was faster but often sent invalid JSON or invented ids; the guardrails rejected those answers.
+  - The first model we chose (`llama-3.3-70b-instruct`) was retired by NVIDIA (410 Gone); the circuit breaker kept the console working on rules.
 
 ## 11. Data (fixtures)
 
@@ -446,7 +461,7 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `GET` | `/scenarios/{id}/slo?exclusions=rate_limited,retry_attempt` | Same, with the viewer's rule choice (comma-separated; empty = no rules). View only: the config file is never changed |
 | `POST` | `/scenarios/{id}/evaluations` | Body `{"actor": "sre-demo", "exclusions": [...]}` (`exclusions` optional; omit to use the config). Records an `indicator_computed` event. Returns `201 {event, evaluation}` |
 | `GET` | `/history/{entity_id}` | Append-only decision history, e.g. `scenario-B` |
-| `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2: `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, cause, no_incident, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence`. `cause` names object, field, old/new value and commit when supported. A 503 with no Envoy flag is a *genuine upstream error* and is never blamed on a mesh field. When nothing is missing for one link it checks the rest, so `missing` lists every gap (scenario P, blind spot). `no_incident` is set when no window crossed its threshold (B: the canary; C: the rate limiter): nothing is attributed. Read-only |
+| `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2 (also returns `reasoning`: adapter, model, ms, tokens, outcome, violations, the model's raw proposal, suspected injections): `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, cause, no_incident, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence`. `cause` names object, field, old/new value and commit when supported. A 503 with no Envoy flag is a *genuine upstream error* and is never blamed on a mesh field. When nothing is missing for one link it checks the rest, so `missing` lists every gap (scenario P, blind spot). `no_incident` is set when no window crossed its threshold (B: the canary; C: the rate limiter): nothing is attributed. Read-only |
 | `POST` | `/scenarios/{id}/attributions` | F2: body `{actor}`. Writes `cause_attributed` (with object, field, previous/current value, change event, evidence ids, ruled-out ids) or `cause_declined` (with the reason and `review_requested: true`) to history. `409 NOT_BURNING` when `no_incident` is set |
 | `GET` | `/scenarios/{id}/plan` | F3: `{no_incident, confidence, decided_at, autonomy_level, approvers, ladder, decisions: [{action: {id, level, title, idempotency, reversible, reversibility, blast_radius, blast_scope, ...}, verdict: ALLOWED\|HELD\|REFUSED, reason, guards: [{guard, status: pass\|hold\|refuse\|not checked, reason}]}]}`. Read-only |
 | `POST` | `/scenarios/{id}/plans` | F3: body `{actor}`. Writes `plan_proposed`, then `approval_requested` per HELD action and `action_refused` per REFUSED action. `409 NOT_BURNING`; `409 INVALID_TRANSITION` unless the cause was attributed first (ADR 0001) |
@@ -458,6 +473,11 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `POST` | `/scenarios/{id}/closure` | F10: body `{actor, reason}`. Only after a recorded verification: writes `incident_closed` with recovery and budget consumed. Otherwise `409 NOT_VERIFIED`, recorded as `closure_refused` |
 | `POST` | `/scenarios/{id}/reopen` | F10: body `{actor, reason}` (reason required). RESOLVED → ATTRIBUTING; the earlier closure stays in history |
 | `POST` | `/scenarios/{id}/resume` | F10: a human takes back an ESCALATED incident → PLANNING |
+| `GET` | `/reasoning` | Which reasoning adapter runs and its circuit breaker: `{adapter, model, breaker_open, consecutive_failures, degraded}`. Never contains the key |
+| `GET` | `/scenarios/{id}/reasoning-input` | Exactly the evidence the model is shown for this scenario |
+| `POST` | `/reasoning/try` | AI sandbox: body `{service, failing_logs, metrics, spans, changes}` (same shape). Returns the model's answer, the guardrail outcome, the rules answer and the final output. Limits: 200 logs, 100 metrics, 100 spans, 50 changes; unique ids. Stores nothing |
+| `POST` | `/scenarios` | Upload a compact fixture document (statement Appendix A.2) as a new scenario. `409 SCENARIO_EXISTS` (never overwrites), `422` for a bad id, no rows or a malformed document |
+| `POST` | `/scenarios/generate` | A new incident from the console form: `{title, total, errors, canary_errors, rate_limited, retried_errors, flag, status, upstream, log_lines, signal_value, traced, self_heal, recovery_errors, changes: [{commit, author, minutes_ago, kind, target, field, old, new, message}]}`. Request rows, metrics, logs, spans, controller and recovery are derived; returns the new id (`U1`, `U2`, …) |
 
 `GET /scenarios/B/slo` (abridged):
 
@@ -499,6 +519,7 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | 409 | `INVALID_TRANSITION` | Not allowed from the incident's current status (named in the message) |
 | 409 | `SELF_HEAL_OWNER`, `AUTONOMY_LEVEL` | A safety guard refused (a recent human change is a hold, released only by approval) |
 | 409 | `NOT_VERIFIED` | Closure attempted with no recorded verification |
+| 409 | `SCENARIO_EXISTS` | An upload reuses an existing scenario id |
 | 200 | (original result) | Replay of an already-applied idempotent action; recorded as `action_replayed` |
 
 ### Planned (features 2–13)
@@ -538,13 +559,15 @@ We are a team of three, so the four roles are covered by three people.
 app/
   core/          pure domain, no framework imports: model.py, ports.py
     slo/         compute.py (SLI, exclusions, burn ladder, budget)
-    attribution/ attribute.py (causal chain, evidence, decline path)
+    attribution/ attribute.py (causal chain, evidence, decline path), guard.py (checks a model's answer)
     safety/      chain.py (recovery ladder + 8-guard safety chain)
     lifecycle.py state machine folded from events, verify()
                  planned: blast/, saga.py, agent/
-  adapters/      config.py, clock.py, telemetry/fixture.py, store/sqlite.py (events, actions, outbox)
+  adapters/      config.py (+ .env loader), clock.py, store/sqlite.py (events, actions, outbox)
+    telemetry/   fixture.py (compact format), generate.py (an incident from the console form)
+    reasoning/   llm.py (NVIDIA NIM + circuit breaker), fault.py (scenario R); rules = no model
     remediation/ sim_cluster.py (simulated cluster; idempotent apply)
-                 planned: changes/, reasoning/ (llm, rules, fault), remediation/git_pr, notify.py
+                 planned: changes/, remediation/git_pr, notify.py
   api/           main.py (FastAPI, IncidentCommand driving adapter)
   config/        slo.yaml, safety.yaml
   worker/        runner.py, __main__.py (outbox consumer; agent runner planned)
@@ -555,15 +578,19 @@ tests/           unit, feature and architecture tests
 infra/           planned: docker-compose (postgres, otel-collector, prometheus, loki, tempo, haproxy, api x2, worker)
 .github/         workflows/tests.yml (runs the tests on every push)
 requirements.txt pinned dependency versions
-docs/            problem-statement.md, spec-decisions.md, adr/0001   planned: more ADRs, c4/
+docs/            problem-statement.md, spec-decisions.md, adr/0001, samples/ (an upload example)   planned: more ADRs, c4/
+.env.example     settings for the AI step; copy to .env (git-ignored) and add your key
 ```
 
 ## 15. Known limitations
 
-- **No LLM yet:** every decision today is deterministic code. The reasoning adapters and the bounded agent are next (see section 10).
+- **AI is one step, not an agent yet:** the model proposes the cause only. The bounded agent (tool loop, budgets, kill switch, trajectory) is next. Model answers vary between runs on hard cases (section 10).
+- **Model answers are cached per server process:** restart the server to ask the model again.
+- **504 timeouts are not attributed yet:** the rules count only 503 and 429 as failing, so a UT (504) incident ends as "insufficient evidence".
+- **New incidents are permanent:** history is append-only, so a created or uploaded incident cannot be deleted; use a separate `DB_PATH` for practice.
+- **Form incidents:** one 5-minute window ending when you press Create, one service (`payments-api`, the only one with an objective in `slo.yaml`).
 - **Simulated cluster:** actions change a simulated cluster, and the indicator after a fix comes from each fixture's `recovery` outcome. No real Kubernetes API is called.
 - **Worker is a separate process:** run `python -m app.worker`, or submitted actions stay pending.
-- **Execute, verify and close are API-only for now:** the console can plan and approve; actions, verification and closure go through `/docs`.
 - **Short fixtures:** fixtures cover 5 minutes, so long burn windows are mostly empty. `assume_clean_history: true` treats the missing time as clean traffic at the observed rate (errata #5). This is shown on screen, not hidden.
 - **Error budget:** assumes the observed request rate holds for the whole 30-day window.
 - **Storage:** SQLite stands in for PostgreSQL until the Docker Compose stack is added.
@@ -574,4 +601,4 @@ docs/            problem-statement.md, spec-decisions.md, adr/0001   planned: mo
 
 - **Problem statement and scenarios:** AI Builders Hackathon 2026 Grand Finale, Metropolitan University, powered by Phitron.
 - **Data:** all of it is synthetic; no real personal, customer or production data is used.
-- **Dependencies:** FastAPI, Uvicorn, Pydantic, PyYAML, pytest.
+- **Dependencies:** FastAPI, Uvicorn, Pydantic, PyYAML, httpx, pytest. AI model: NVIDIA NIM (`nvidia/nemotron-3-ultra-550b-a55b`).
