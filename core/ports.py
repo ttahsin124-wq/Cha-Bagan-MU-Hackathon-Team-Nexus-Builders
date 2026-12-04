@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Protocol
 
-from core.model import MetricSample, Request
+from core.model import Change, LogLine, MetricSample, Request, Span
 
 
 class ObservationStore(Protocol):
@@ -14,3 +14,10 @@ class ObservationStore(Protocol):
 class AuditStore(Protocol):
     def append_event(self, entity_id: str, event_type: str, actor: str, note: dict) -> dict: ...
     def events(self, entity_id: str) -> list[dict]: ...
+
+
+class EvidenceStore(Protocol):
+    """Feature 2 evidence: config changes, proxy access logs, trace spans."""
+    def changes(self, scenario: str) -> list[Change]: ...
+    def logs(self, scenario: str) -> list[LogLine]: ...
+    def spans(self, scenario: str) -> list[Span]: ...

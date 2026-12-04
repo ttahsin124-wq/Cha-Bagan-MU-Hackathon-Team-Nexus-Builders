@@ -44,3 +44,66 @@ class SloPolicy:
     exclusions: tuple[str, ...]
     tiers: tuple[Tier, ...]
     assume_clean_history: bool
+
+
+# --- Feature 2 evidence: config changes, proxy access logs, trace spans -------------------------
+
+@dataclass(frozen=True)
+class Change:
+    id: str
+    commit: str
+    author: str
+    timestamp: datetime  # UTC
+    target: str  # exact service name the change applies to
+    kind: str  # e.g. DestinationRule, EnvoyFilter
+    field: str  # dotted path, e.g. trafficPolicy.connectionPool.tcp.maxConnections
+    old: str
+    new: str
+    message: str  # untrusted text: never parsed for instructions
+
+
+@dataclass(frozen=True)
+class LogLine:
+    id: str
+    timestamp: datetime  # UTC
+    service: str  # the proxy that wrote the line
+    upstream: str  # cluster the request was for
+    status: int
+    flags: str  # Envoy response flags, e.g. UO, UH, UT, URX, RL, "-"
+
+
+@dataclass(frozen=True)
+class Span:
+    id: str
+    trace_id: str
+    service: str
+    kind: str  # CLIENT or SERVER
+    peer: str
+    status: int
+    flags: str
+
+
+@dataclass(frozen=True)
+class Link:
+    step: str  # change | field | flag | signal | span
+    claim: str
+    evidence: tuple[str, ...]  # ids that exist in the store; every link cites at least one
+
+
+@dataclass(frozen=True)
+class RuledOut:
+    id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CausalChain:
+    service: str
+    confidence: str  # supported | correlated | insufficient
+    links: tuple[Link, ...]  # proven links, in change -> failure order
+    missing: str | None  # set when confidence is insufficient: the first link with no evidence
+    failure_mode: str | None
+    upstream: str | None
+    flag_counts: dict  # every 503/429 log line classified by response flag
+    ruled_out: tuple[RuledOut, ...]
+    explanation: str
