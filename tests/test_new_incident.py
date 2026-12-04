@@ -73,6 +73,16 @@ def test_missing_metric_is_a_blind_spot(env):
     assert chain["confidence"] == "insufficient" and "metric" in chain["missing"]
 
 
+def test_timeout_incident_is_attributed(env):
+    """UT / 504: a lowered route timeout is named as the cause, not left as insufficient evidence."""
+    c, _ = env
+    change = {"commit": "c0ffee1", "author": "nusrat", "minutes_ago": 90, "kind": "VirtualService",
+              "target": "orders-db", "field": "http.timeout", "old": "5s", "new": "200ms", "message": "tighten"}
+    sid = c.post("/scenarios/generate", json=form(flag="UT", status=504, changes=[change])).json()["scenario"]
+    chain = c.get(f"/scenarios/{sid}/causal-chain").json()
+    assert chain["confidence"] == "supported" and chain["cause"]["commit"] == "c0ffee1" and "UT" in chain["flag_counts"]
+
+
 def test_bad_form_input_is_refused(env):
     c, _ = env
     assert c.post("/scenarios/generate", json=form(errors=30000)).status_code == 422  # more failures than requests

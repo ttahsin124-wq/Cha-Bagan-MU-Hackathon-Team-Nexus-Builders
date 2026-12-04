@@ -21,7 +21,7 @@ MECHANISMS = {
     "RL": ("rate-limit shed", ("http_local_rate_limit_rate_limited",), {"local_rate_limit", "max_tokens", "tokens_per_fill"}),
 }
 GENUINE = "-"  # no Envoy flag: the proxy passed on the upstream's own 503
-FAILING = {503, 429}
+FAILING = {503, 504, 429}  # 504 = upstream timeout (UT)
 BST = timezone(timedelta(hours=6), "BST")
 CITE = 5  # ids cited per link; the claim carries the full count
 ORDER = ("change", "field", "flag", "signal", "span")  # README order; links are found failure-first

@@ -36,7 +36,7 @@ def incident_fixture(scenario: str, form: dict, end: datetime | None = None) -> 
         key = ("canary" if canary else "stable", "true" if rejected else "false")
         total[key] += 1
         if outcome != "success":
-            errs[key + ("429" if rejected else "503",)] += 1
+            errs[key + ("429" if rejected else str(status),)] += 1
     series = []
 
     def metric(name, labels, value):

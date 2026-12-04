@@ -212,7 +212,7 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 | **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ features 1, 2, 3, 9, 10 · ⏳ F8 severity and later features |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
 | **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D, P |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, Q (injection flag) and R (faulty model) (133 tests) · ⏳ E, I–O |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, Q (injection flag) and R (faulty model) (134 tests) · ⏳ E, I–O |
 | **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
 | **No hard-coding.** No scenario ID, record ID or result number appears in `app/core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
 | **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m tools.make_fixtures <dir> <seed>`, tested |
@@ -248,7 +248,7 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 | F10 Verify, close, escalate | ✅ implemented, after-fix telemetry **simulated** | `tests/test_lifecycle.py` (A closed, H escalated, reopen) |
 | F4–F6, F8, F12, F13 | ⏳ planned | |
 
-**133 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
+**134 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ### Feature 1 in detail
 
@@ -586,7 +586,6 @@ docs/            problem-statement.md, spec-decisions.md, adr/0001, samples/ (an
 
 - **AI is one step, not an agent yet:** the model proposes the cause only. The bounded agent (tool loop, budgets, kill switch, trajectory) is next. Model answers vary between runs on hard cases (section 10).
 - **Model answers are cached per server process:** restart the server to ask the model again.
-- **504 timeouts are not attributed yet:** the rules count only 503 and 429 as failing, so a UT (504) incident ends as "insufficient evidence".
 - **New incidents are permanent:** history is append-only, so a created or uploaded incident cannot be deleted; use a separate `DB_PATH` for practice.
 - **Form incidents:** one 5-minute window ending when you press Create, one service (`payments-api`, the only one with an objective in `slo.yaml`).
 - **Simulated cluster:** actions change a simulated cluster, and the indicator after a fix comes from each fixture's `recovery` outcome. No real Kubernetes API is called.
