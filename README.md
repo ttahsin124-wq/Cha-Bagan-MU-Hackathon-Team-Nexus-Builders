@@ -328,35 +328,44 @@ The console can plan and approve, but has no execute or close buttons yet, so us
 
 ## 9. Architecture
 
-**Hexagonal (Ports and Adapters).** The domain core is pure Python and imports no framework, database driver, HTTP client or LLM SDK. `tests/test_architecture.py` enforces this.
+**Hexagonal (Ports and Adapters), as in our Implementation Plan.** The domain core owns every port and imports no framework, database driver, HTTP client or LLM SDK; `tests/test_architecture.py` fails the build if it does. Two driving adapters (UI and REST API) call the core; the core calls five groups of driven ports, each with a fixture or simulated adapter and a live adapter.
+
+✅ = built and tested · ⏳ = planned (same shape as the plan, not built yet)
 
 ```mermaid
 flowchart LR
-  subgraph Driving
-    UI[Operator console<br/>web/]
-    API[FastAPI<br/>app/api/main.py]
+  subgraph Driving["Driving side"]
+    UI["Operator UI ✅<br/>web/"]
+    API["REST API ✅<br/>FastAPI, app/api/"]
+    WRK["Worker ✅<br/>outbox consumer, app/worker/"]
   end
-  subgraph Core["Domain core (app/core/) - no frameworks"]
-    OBS[slo/compute.py<br/>SLI, exclusions, burn ladder]
-    ATT[attribution/attribute.py<br/>causal chain]
-    DEC[safety/chain.py<br/>plan + safety chain]
-    LIFE[lifecycle.py<br/>state machine + verify]
-    PORTS[ports.py]
+  subgraph Core["Domain core, app/core/ — no framework or SDK imports"]
+    SLO["SLO math + exclusions ✅"]
+    ATT["Attribution + evidence ✅"]
+    BLAST["Blast radius + severity ⏳"]
+    SAFE["Safety chain, 8 guards ✅"]
+    LIFE["Lifecycle state machine ✅"]
+    SAGA["Remediation saga ⏳"]
+    AGENT["Agent loop + guardrails ⏳"]
+    EVT["Event model, audit ✅"]
   end
-  subgraph Driven["Adapters (app/adapters/)"]
-    FX[fixtures loader]
-    DB[(SQLite store<br/>append-only events)]
-    CFG[app/config/slo.yaml<br/>app/config/safety.yaml]
-    LLM[LLM adapter - planned]
-    RULES[rules adapter - planned]
-    FAULT[fault adapter - planned]
-    SIM[sim cluster<br/>remediation adapter]
+  subgraph Driven["Driven ports and their adapters"]
+    TEL["Metrics / Log / TraceQuery<br/>fixture ✅ · Prometheus, Loki, Tempo ⏳"]
+    CHG["ChangeEvent<br/>fixture ✅ · Git, GitOps, K8s audit, flags ⏳"]
+    REM["Remediation<br/>simulated cluster ✅ · Git PR ⏳"]
+    RSN["Reasoning<br/>LLM ⏳ · rules ⏳ · fault replay ⏳"]
+    AUD["AuditStore, Clock, Notify<br/>SQLite events + outbox ✅ · Clock ✅ · Postgres ⏳ · Notify ⏳"]
   end
-  WORKER[worker<br/>app/worker/] --> DB
-  UI --> API --> OBS
-  OBS --> PORTS
-  PORTS -.implemented by.-> FX & DB & CFG & SIM & LLM & RULES & FAULT
+  UI --> API --> Core
+  WRK --> Core
+  Core --> TEL & CHG & REM & RSN & AUD
 ```
+
+**Where we differ from the plan today, and why:**
+- **SQLite instead of PostgreSQL:** Docker is not installed yet. The store sits behind a port, so switching is an adapter change.
+- **Architecture test:** an AST check in `tests/test_architecture.py` instead of an import-linter contract. It enforces the same rule.
+- **No `adapters.yaml` yet:** adapters are wired in `app/api/main.py`; choosing them from config is planned (the `CLOCK` setting is the first one).
+- **Ladder lives in `app/config/safety.yaml`,** not a separate `ladder.yaml`.
 
 **Patterns** (Section 19):
 
@@ -371,6 +380,9 @@ flowchart LR
 | Command | Each action is a stored command with an idempotency key (F9) | ✅ (revert-PR saga, F5: ⏳) |
 | Transactional Outbox | Action + outbox row + event in one transaction; `app/worker/` records each outcome exactly once | ✅ |
 | Circuit Breaker | LLM falls back to rules (F11) | ⏳ |
+| Pipes & Filters | The 8 stages (Collect → Observe → Correlate → Attribute → Decide → Remediate → Verify → Learn) as `run(input) -> StageResult` | ⏳ |
+| Saga | Revert PR → approval + CI → sync confirmed → verify, each step with undo (F5) | ⏳ |
+| Observer | Domain events on a bus that the UI, audit and notifier subscribe to | ⏳ |
 
 **Also planned (Section 19):**
 - **Live adapter swap during judging:** change one port's adapter in configuration and run the same incident again.
