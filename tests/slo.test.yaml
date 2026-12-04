@@ -1,0 +1,19 @@
+# Fixed copy of config/slo.yaml for the tests. Judges may edit the live file; the tests keep this one.
+# SLO policy. Edit and re-run: everything recomputes from stored data (R1).
+# Errata reading used: see README line 1.
+services:
+  payments-api:
+    objective: 0.999
+    window_days: 30
+    exclusions: [canary, rate_limited, retry_attempt]
+    # Fixtures cover only 5 minutes. true = treat the missing part of long windows as clean
+    # traffic at the observed rate (errata #5: scenario A 1h burn = 11.8x). false = long window
+    # uses only the data present.
+    assume_clean_history: true
+
+# Fixed by the statement (R1). Long AND short window must both exceed the threshold.
+ladder:
+  - {name: tier-1, long: 1h, short: 5m, threshold: 14.4}
+  - {name: tier-2, long: 6h, short: 30m, threshold: 6}
+  - {name: tier-3, long: 1d, short: 2h, threshold: 3}
+  - {name: tier-4, long: 3d, short: 6h, threshold: 1}

@@ -8,7 +8,7 @@ from api.main import create_app
 from scripts.make_fixtures import main as make_fixtures
 from scripts.seed import seed
 
-CONFIG = Path(__file__).resolve().parent.parent / "config" / "slo.yaml"
+CONFIG = Path(__file__).resolve().parent / "slo.test.yaml"  # fixed answer key; config/slo.yaml is for live edits
 
 
 @pytest.fixture(scope="module")
@@ -62,6 +62,25 @@ def test_wrong_config_gives_a_clear_message_then_recovers(env, bad, expect):
     key = bad.split(":")[0]
     cfg.write_text("\n".join(f"    {bad}" if line.strip().startswith(key + ":") else line
                              for line in good.splitlines()), encoding="utf-8")
+    r = c.get("/scenarios/A/slo")
+    assert r.status_code == 422 and r.json()["error"] == "CONFIG_INVALID" and expect in r.json()["message"]
+    cfg.write_text(good, encoding="utf-8")
+    assert c.get("/scenarios/A/slo").status_code == 200
+
+
+@pytest.mark.parametrize("old, new, expect", [
+    ("    window_days: 30\n", "", "missing 'window_days'"),
+    ("long: 1h", "long: 90", "must look like 5m, 1h or 3d"),
+    ("long: 1h", "long: 1w", "must look like 5m, 1h or 3d"),
+    ("exclusions: [canary, rate_limited, retry_attempt]", "exclusions: canary", "must be a list"),
+    ("assume_clean_history: true", "assume_clean_history: maybe", "true or false"),
+    ("  payments-api:", "payments-api:\n  :", "not valid YAML"),
+])
+def test_broken_config_never_crashes(env, old, new, expect):
+    c, cfg = client(env), env[1]
+    good = cfg.read_text(encoding="utf-8")
+    assert old in good
+    cfg.write_text(good.replace(old, new, 1), encoding="utf-8")
     r = c.get("/scenarios/A/slo")
     assert r.status_code == 422 and r.json()["error"] == "CONFIG_INVALID" and expect in r.json()["message"]
     cfg.write_text(good, encoding="utf-8")
@@ -143,3 +162,9 @@ def test_events_table_is_append_only(env):
     c.post("/scenarios/A/evaluations", json={})
     with pytest.raises(sqlite3.DatabaseError, match="append-only"):
         sqlite3.connect(env[0]).execute("DELETE FROM events")
+
+
+def test_live_config_file_is_valid():
+    """Whatever a judge sets in config/slo.yaml, it must still load (numbers may differ from the answer key)."""
+    from adapters.config import load_policy
+    assert load_policy("payments-api", CONFIG.parent.parent / "config" / "slo.yaml").objective > 0

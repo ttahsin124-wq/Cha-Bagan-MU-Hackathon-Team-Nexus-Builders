@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from adapters.config import load_policy
+from tests.test_feature1 import CONFIG
 from core.model import Request
 from core.observe import evaluate
 
@@ -32,7 +33,7 @@ ERR = {"outcome": "error"}
 
 @pytest.fixture
 def policy():
-    return load_policy("payments-api")
+    return load_policy("payments-api", CONFIG)
 
 
 def test_pool_collapse_burns_142x_on_short_window(policy):  # scenario A
@@ -98,4 +99,4 @@ def test_unknown_exclusion_rule_is_rejected(policy):
 
 def test_unknown_service_is_not_mapped_to_a_near_name():
     with pytest.raises(KeyError, match="fx-rates-cache"):
-        load_policy("fx-rates-cache")
+        load_policy("fx-rates-cache", CONFIG)
