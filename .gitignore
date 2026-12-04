@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+node_modules/
+data/
+
+# not for the repo: organisers' document, internal AI notes, generated data (recreate with: python -m scripts.seed)
+docs/problem-statement.md
+CLAUDE.md
+fixtures/synthetic/
