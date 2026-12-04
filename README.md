@@ -72,7 +72,7 @@ The signature features alone do not satisfy the statement; together, all 13 cove
 | 1 | Real user impact vs dashboard noise | The true customer error rate, with every exclusion shown and toggleable | ✅ implemented |
 | 2 | Exact causal chain proof | Change → field → signal → failure, every link proven, or "insufficient evidence" | ✅ implemented |
 | 3 | Safety guard chain and refusal card | A fixed safety checklist before any action; a refusal is shown as a first-class decision | ✅ implemented |
-| 4 | Cost of waiting vs cost of acting | Budget lost per minute of waiting, against the risk of acting now | ⏳ planned |
+| 4 | Cost of waiting vs cost of acting | Budget lost per minute of waiting, against the risk of acting now | ✅ implemented |
 | 5 | GitOps conflict prediction and safe revert | Predicts that GitOps would undo a direct fix; fixes through a revert pull request instead | ⏳ planned |
 | 6 | Targeted human question and memory | One precise question to the right owner; the answer is remembered | ⏳ planned |
 | 7 | Prompt-injection and untrusted-data shield | External text is data, never instructions; attacks are flagged | ⏳ planned |
@@ -243,9 +243,10 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 | F3 Safety chain + approvals | ✅ implemented | `tests/test_feature3.py` (F held, G refused, guard order) |
 | F9 Idempotent execution | ✅ implemented, cluster **simulated** | `tests/test_lifecycle.py` (replay, outbox, worker race, one transaction) |
 | F10 Verify, close, escalate | ✅ implemented, after-fix telemetry **simulated** | `tests/test_lifecycle.py` (A closed, H escalated, reopen) |
-| F4–F8, F11–F13 | ⏳ planned | |
+| F4 Cost of waiting | ✅ implemented (uses the F3 verdict, never its own guards) | `tests/test_feature4.py` (A held then act once approved, F/G page, H act, B/C wait) |
+| F5–F8, F11–F13 | ⏳ planned | |
 
-**103 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
+**129 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ### Feature 1 in detail
 
@@ -437,6 +438,7 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2: `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, cause, no_incident, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence`. `cause` names object, field, old/new value and commit when supported. A 503 with no Envoy flag is a *genuine upstream error* and is never blamed on a mesh field. When nothing is missing for one link it checks the rest, so `missing` lists every gap (scenario P, blind spot). `no_incident` is set when no window crossed its threshold (B: the canary; C: the rate limiter): nothing is attributed. Read-only |
 | `POST` | `/scenarios/{id}/attributions` | F2: body `{actor}`. Writes `cause_attributed` (with object, field, previous/current value, change event, evidence ids, ruled-out ids) or `cause_declined` (with the reason and `review_requested: true`) to history. `409 NOT_BURNING` when `no_incident` is set |
 | `GET` | `/scenarios/{id}/plan` | F3: `{no_incident, confidence, decided_at, autonomy_level, approvers, ladder, decisions: [{action: {id, level, title, idempotency, reversible, reversibility, blast_radius, blast_scope, ...}, verdict: ALLOWED\|HELD\|REFUSED, reason, guards: [{guard, status: pass\|hold\|refuse\|not checked, reason}]}]}`. Read-only |
+| `GET` | `/scenarios/{id}/cost-of-waiting?wait=10` | F4: `wait` is 5 or 10 (else 422). `{burn_rate, cost_of_waiting, budget_per_minute, budget_remaining, budget_remaining_after_wait, fix, fix_verdict, acting_risks, recommendation: act\|wait\|page, reason}`. Cost = burn rate × minutes ÷ budget-window minutes. The recommendation follows the F3 verdict on the fix: ALLOWED → act, HELD or REFUSED → page, no proven cause → page, nothing burning → wait. Read-only |
 | `POST` | `/scenarios/{id}/plans` | F3: body `{actor}`. Writes `plan_proposed`, then `approval_requested` per HELD action and `action_refused` per REFUSED action. `409 NOT_BURNING`; `409 INVALID_TRANSITION` unless the cause was attributed first (ADR 0001) |
 | `POST` | `/scenarios/{id}/rejections` | Body `{actor, action_id, reason}`. An approver rejects a held action: AWAITING_APPROVAL → NEEDS_REVIEW, then attribution runs again (statement Figure 5, ADR 0001). `403`, `404`, `409` |
 | `POST` | `/scenarios/{id}/approvals` | F3: body `{actor, action_id}`. Writes `approval_granted` and releases the holds. `403 NOT_APPROVER` (role not in `approvers`), `404` unknown action, `409 ACTION_REFUSED` (a refusal cannot be approved), `409 APPROVAL_NOT_NEEDED`; approving again returns `200` with no new event |
