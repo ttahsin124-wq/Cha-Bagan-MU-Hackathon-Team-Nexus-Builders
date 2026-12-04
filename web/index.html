@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CHA-BAGAN OPS AI — Is it burning?</title>
+<style>
+  :root { --bg:#f6f5f1; --card:#fff; --ink:#1d1f1c; --mute:#5d625b; --line:#dedcd3;
+          --burn:#b3261e; --ok:#1f6f43; --warn:#8a5a00; --accent:#2f5d50; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:14px 24px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; letter-spacing:.02em; }
+  header .errata { color:var(--mute); font-size:13px; }
+  nav { display:flex; gap:6px; margin-left:auto; flex-wrap:wrap; }
+  nav button { border:1px solid var(--line); background:var(--card); padding:6px 12px; border-radius:6px; cursor:pointer; font:inherit; }
+  nav button[aria-pressed=true] { background:var(--accent); color:#fff; border-color:var(--accent); }
+  main { max-width:1000px; margin:24px auto; padding:0 24px; display:grid; gap:16px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:20px 22px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.08em; color:var(--mute); margin:0 0 10px; }
+  .status { display:inline-block; font-weight:700; padding:2px 10px; border-radius:4px; color:#fff; margin-right:8px; }
+  .BURNING { background:var(--burn); } .NOT-PAGING { background:var(--ok); } .WATCH { background:var(--warn); }
+  .answer { font-size:20px; line-height:1.4; margin:0 0 6px; }
+  .sub { color:var(--mute); margin:0; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px,1fr)); gap:12px; margin-top:16px; }
+  .kpi { border-top:3px solid var(--line); padding-top:8px; }
+  .kpi b { display:block; font-size:24px; font-variant-numeric:tabular-nums; }
+  .kpi span { color:var(--mute); font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; color:var(--mute); font-weight:600; text-transform:uppercase; letter-spacing:.05em; }
+  .num { text-align:right; }
+  .fire { color:var(--burn); font-weight:700; } .quiet { color:var(--ok); font-weight:600; }
+  .note { color:var(--mute); font-size:13px; margin:10px 0 0; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .primary { background:var(--accent); color:#fff; border:0; padding:9px 16px; border-radius:6px; font:inherit; font-weight:600; cursor:pointer; }
+  .primary:focus-visible, nav button:focus-visible { outline:3px solid #f0b429; outline-offset:2px; }
+  code { font-size:13px; background:#f0eee7; padding:1px 5px; border-radius:4px; }
+  .err { color:var(--burn); }
+  .kpi.user { border-top-color:var(--accent); }
+  .toggles { border:0; padding:0; margin:0 0 8px; display:grid; gap:8px; }
+  .toggles legend { margin-bottom:6px; }
+  .toggle { display:flex; gap:10px; align-items:flex-start; cursor:pointer; }
+  .toggle input { width:18px; height:18px; margin-top:3px; accent-color:var(--accent); }
+  .toggle input:focus-visible { outline:3px solid #f0b429; outline-offset:2px; }
+  .override { background:#fbf3e2; border-radius:6px; padding:10px 12px; margin:8px 0 0; }
+  .link { background:none; border:0; color:var(--accent); text-decoration:underline; font:inherit; cursor:pointer; padding:0; margin-left:6px; }
+  .link:focus-visible { outline:3px solid #f0b429; outline-offset:2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CHA-BAGAN OPS AI</h1>
+  <span class="errata" id="errata"></span>
+  <nav id="tabs" aria-label="Scenario"></nav>
+</header>
+<main id="main"><section><p class="sub">Loading…</p></section></main>
+
+<script>
+const pct = v => (v * 100).toFixed(2) + "%";
+const x = v => v.toFixed(1) + "×";
+const n = v => Math.round(v).toLocaleString("en-US");
+const bst = iso => new Date(iso).toLocaleString("en-GB", { timeZone: "Asia/Dhaka", hour12: false }) + " BST";
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const dur = s => s >= 86400 ? s / 86400 + "d" : s >= 3600 ? s / 3600 + "h" : s / 60 + "m";
+let current = null, scenarios = [], last = "";
+const chosen = {};  // scenario -> list of rules the viewer switched on (absent = use config)
+
+function verdict(d) {
+  const ev = d.request_path, m = d.metric_path;
+  const top = [...ev.exclusions].sort((a, b) => b.removed - a.removed)[0];
+  const dash = m ? m.error_rate_unfiltered : ev.error_rate_unfiltered;
+  const fired = ev.tiers.filter(t => t.fires);
+  if (fired.length) {
+    const t = fired[0];
+    return { status: "BURNING", text: `Users are failing: ${pct(ev.error_rate)} of user-visible requests errored, burning the budget at ${x(ev.burn_rate)}.`,
+      why: `${t.name} fired: long window ${x(t.long_burn)} and short window ${x(t.short_burn)} are both above ${x(t.threshold)}.` };
+  }
+  const shortOnly = ev.tiers.find(t => t.short_burn > t.threshold);
+  const masked = dash - ev.error_rate > 0.01 && top && top.removed > 0;
+  let text = `No page: users see ${pct(ev.error_rate)} errors (burn ${x(ev.burn_rate)}).`;
+  if (shortOnly) text = `Short window burning hard: users see ${pct(ev.error_rate)} errors (${x(ev.burn_rate)}), but the long window has not confirmed it yet, so no page.`;
+  else if (masked) text = `No page: the dashboard shows ${pct(dash)}, but users see ${pct(ev.error_rate)}. The difference is ${top.reason.split(" (")[0]}.`;
+  let why = "No tier has both windows above its threshold.";
+  if (shortOnly) why = `${shortOnly.name}: the short window (${x(shortOnly.short_burn)}) is above ${x(shortOnly.threshold)}, but the long window is ${x(shortOnly.long_burn)} and only ${Math.round(shortOnly.long_coverage * 100)}% of it has data (assume_clean_history = ${d.policy.assume_clean_history}).`;
+  return { status: shortOnly ? "WATCH" : "NOT-PAGING", text, why };
+}
+
+function render(d) {
+  const ev = d.request_path, m = d.metric_path, v = verdict(d);
+  const dash = m ? m.error_rate_unfiltered : ev.error_rate_unfiltered;
+  const exRows = ev.exclusions.length ? ev.exclusions.map(e => `<tr><td><code>${esc(e.rule)}</code><br><span class="sub">${esc(e.reason)}</span></td>
+      <td class="num">${n(e.removed)}</td><td class="num">${pct(e.error_rate_without_rule)}</td>
+      <td class="num">${m ? pct(m.error_rate_without_rule[e.rule]) : "—"}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="sub">No rules applied: this is the raw dashboard number.</td></tr>`;
+  const toggles = d.available_exclusions.map(a => `<label class="toggle"><input type="checkbox" data-rule="${esc(a.rule)}" ${a.applied ? "checked" : ""}>
+      <span><code>${esc(a.rule)}</code> <span class="sub">${esc(a.reason)}</span></span></label>`).join("");
+  const tierRows = ev.tiers.map(t => {
+    const p = d.policy.tiers.find(p => p.name === t.name);
+    return `<tr><td>${esc(t.name)}</td><td>${dur(p.long_seconds)} &amp; ${dur(p.short_seconds)}</td>
+      <td class="num">${x(t.threshold)}</td><td class="num">${x(t.long_burn)}<br><span class="sub">${Math.round(t.long_coverage * 100)}% has data</span></td>
+      <td class="num">${x(t.short_burn)}</td><td class="${t.fires ? "fire" : "quiet"}">${t.fires ? "FIRES" : "quiet"}</td></tr>`;
+  }).join("");
+  document.getElementById("main").innerHTML = `
+  <section aria-live="polite">
+    <h2>Is it burning? · scenario ${esc(d.scenario)} · ${esc(d.policy.service)}</h2>
+    <p class="answer"><span class="status ${v.status}">${v.status.replace("-", " ")}</span>${esc(v.text)}</p>
+    <p class="sub">${esc(v.why)}</p>
+    <div class="kpis">
+      <div class="kpi"><b>${pct(dash)}</b><span>dashboard error rate (no exclusions)</span></div>
+      <div class="kpi user"><b>${pct(ev.error_rate)}</b><span>real user error rate · SLI ${pct(ev.sli)} vs objective ${pct(ev.objective)}</span></div>
+      <div class="kpi"><b>${x(ev.burn_rate)}</b><span>single-window burn (whole fixture)</span></div>
+      <div class="kpi"><b>${pct(ev.budget_consumed)}</b><span>of ${d.policy.window_days}-day budget used · ${pct(ev.budget_remaining)} left</span></div>
+    </div>
+    <p class="note">${n(ev.bad)} failed of ${n(ev.total)} user-visible requests · window ${bst(d.window.start)} → ${bst(d.window.end)}</p>
+  </section>
+  <section>
+    <h2>Exclusion rules: switch one off to see its effect</h2>
+    <fieldset class="toggles"><legend class="sub">Rules applied to this view</legend>${toggles}</fieldset>
+    ${d.overridden ? `<p class="override" role="status"><span class="status WATCH">YOUR VIEW</span>You changed the rules for this view only. <code>config/slo.yaml</code> still applies ${d.configured_exclusions.map(r => `<code>${esc(r)}</code>`).join(" ") || "no rules"}.
+      <button class="link" id="reset">Back to config rules</button></p>` : ""}
+    <h2 style="margin-top:16px">Exclusions applied</h2>
+    <table><thead><tr><th>Rule</th><th class="num">Requests removed</th><th class="num">Error rate without this rule</th><th class="num">Same, from metrics</th></tr></thead>
+    <tbody>${exRows}</tbody></table>
+    <p class="note">Default rules come from <code>config/slo.yaml</code>. Switches change only this view; editing the file changes the default. Either way the numbers recompute from stored data, with nothing re-ingested.</p>
+  </section>
+  <section>
+    <h2>Burn-rate ladder (long AND short must both exceed)</h2>
+    <table><thead><tr><th>Tier</th><th>Windows</th><th class="num">Threshold</th><th class="num">Long burn</th><th class="num">Short burn</th><th>Decision</th></tr></thead>
+    <tbody>${tierRows}</tbody></table>
+  </section>
+  <section>
+    <h2>Two independent paths</h2>
+    <p class="answer" style="font-size:16px">${d.paths_agree === null ? "No metric series in this fixture." :
+      d.paths_agree ? `<span class="status NOT-PAGING">AGREE</span>Request rows and metric counters both give ${pct(ev.error_rate)}.`
+                    : `<span class="status BURNING">DISAGREE</span>Requests give ${pct(ev.error_rate)}, metrics give ${pct(m.error_rate)}.`}</p>
+    ${m ? `<p class="note">Metric evidence: ${m.evidence.map(e => `<code>${esc(e)}</code>`).join(" ")}</p>` : ""}
+  </section>
+  <section>
+    <h2>History</h2>
+    <div class="row"><button class="primary" id="record">Record this evaluation</button><span class="sub">as sre-demo · writes an <code>indicator_computed</code> event</span></div>
+    <table style="margin-top:12px"><thead><tr><th>When</th><th>Event</th><th>Actor</th><th>Note</th></tr></thead><tbody id="history"></tbody></table>
+  </section>`;
+  document.getElementById("record").onclick = async () => {
+    const body = { actor: "sre-demo" };
+    if (chosen[current]) body.exclusions = chosen[current];
+    await fetch(`/scenarios/${current}/evaluations`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    refresh();
+  };
+  document.querySelectorAll("input[data-rule]").forEach(box => box.onchange = () => {
+    chosen[current] = [...document.querySelectorAll("input[data-rule]:checked")].map(b => b.dataset.rule);
+    refresh(box.dataset.rule);
+  });
+  const reset = document.getElementById("reset");
+  if (reset) reset.onclick = () => { delete chosen[current]; refresh(); };
+}
+
+async function loadHistory() {
+  const rows = await (await fetch(`/history/scenario-${current}`)).json();
+  const el = document.getElementById("history");
+  if (el) el.innerHTML = rows.length ? rows.slice().reverse().map(e => `<tr><td>${bst(e.timestamp)}</td><td><code>${esc(e.event_type)}</code></td>
+    <td>${esc(e.actor)}</td><td>SLI ${pct(e.note.sli)} · burn ${x(e.note.burn_rate)} · objective ${pct(e.note.objective)} · ${e.note.pages ? "paged" : "no page"}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="sub">No recorded evaluations yet.</td></tr>`;
+}
+
+async function refresh(focusRule) {
+  try {
+    const q = chosen[current] ? `?exclusions=${encodeURIComponent(chosen[current].join(","))}` : "";
+    const r = await fetch(`/scenarios/${current}/slo${q}`);
+    if (!r.ok) throw new Error((await r.json()).message);
+    const text = await r.text();
+    if (text !== last) {  // redraw only on change, so keyboard focus is not lost every 2 s
+      last = text;
+      render(JSON.parse(text));
+      if (focusRule) document.querySelector(`input[data-rule="${focusRule}"]`)?.focus();
+    }
+    await loadHistory();
+  } catch (e) {
+    document.getElementById("main").innerHTML = `<section><p class="err">Could not load: ${esc(e.message)}</p></section>`;
+  }
+}
+
+function tabs() {
+  document.getElementById("tabs").innerHTML = scenarios.map(s =>
+    `<button aria-pressed="${s.id === current}" data-id="${esc(s.id)}">${esc(s.id)} · ${esc(s.title)}</button>`).join("");
+  document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => { current = b.dataset.id; tabs(); refresh(); });
+}
+
+(async () => {
+  document.getElementById("errata").textContent = "Reading: Part I numbers (synthetic fixtures) · times in BST (UTC+6)";
+  scenarios = await (await fetch("/scenarios")).json();
+  if (!scenarios.length) {
+    document.getElementById("main").innerHTML = `<section><p>No scenarios loaded. Run <code>python -m scripts.seed</code>.</p></section>`;
+    return;
+  }
+  current = scenarios[0].id; tabs(); refresh();
+  setInterval(refresh, 2000);
+})();
+</script>
+</body>
+</html>
