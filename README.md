@@ -1,5 +1,3 @@
-> **Errata reading (Section 17):** we use the **Part I numbers** for scenarios A–H. Part II scenarios will use `fixtures/corrected/`. The same line appears in the operator console header.
-
 # CHA-BAGAN OPS AI
 
 **The incident agent that knows when not to act.**
