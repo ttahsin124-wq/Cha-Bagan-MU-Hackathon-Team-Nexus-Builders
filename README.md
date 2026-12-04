@@ -464,7 +464,7 @@ We are a team of three, so the four roles are covered by three people.
 | **Backend / Data** | M1 | `core/` (SLI, burn ladder, severity, safety chain, state machine, idempotency, verify), store, API, Docker Compose, nginx |
 | **AI / Policy** | M2 | `adapters/llm`, rules and fault adapters, causal chain, guardrails, agent loop, trajectory, all scenario tests, architecture test |
 | **Frontend** | M3 | `web/` operator console, role switcher, evidence drawer, refusal card, approvals |
-| **Storyteller / Presenter** | M3 (lead), all three present | README, ADRs, deck, 3-minute demo; every member explains their own part in Q&A |
+| **Storyteller / Presenter** | M3 , all three present | README, ADRs, deck, 3-minute demo; every member explains their own part in Q&A |
 
 **Working rules:**
 - One module per task, with its test.
