@@ -1,5 +1,6 @@
 """FastAPI driving adapter: feature 1 "Is it really burning?" (R1), feature 2 "What broke?" (R2),
-feature 3 "Is it safe to act?" (R4 plan + safety chain, R5 idempotent execution, R6 verify and close)."""
+feature 3 "Is it safe to act?" (R4 plan + safety chain, R5 idempotent execution, R6 verify and close),
+feature 4 "What does waiting cost?" (R4)."""
 import os
 import sqlite3
 from dataclasses import asdict, replace
@@ -16,6 +17,7 @@ from app.adapters.store.sqlite import SqliteStore
 from app.core.lifecycle import TRANSITIONS, InvalidTransition, fold, require, verify
 from app.core.attribution.attribute import attribute, no_incident, unknown_evidence
 from app.core.safety.chain import check, propose_plan
+from app.core.safety.cost import WAITS, weigh
 from app.core.slo.compute import EXCLUSIONS, evaluate, evaluate_metrics
 from app.core.ports import ActionStore, AuditStore, Clock, EvidenceStore, ObservationStore, Remediation
 
@@ -215,6 +217,17 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
                 "decided_at": clock.now(scenario).isoformat(), "autonomy_level": policy.autonomy_level,
                 "approvers": list(policy.approvers), "ladder": list(policy.ladder),
                 "decisions": [asdict(d) for d in decisions]}
+
+    @app.get("/scenarios/{scenario}/cost-of-waiting")
+    def cost_of_waiting(scenario: str, wait: int = 10, service: str = "payments-api"):
+        """F4: budget lost by waiting `wait` minutes vs the safety chain's verdict on the fix: act, wait or page."""
+        if wait not in WAITS:
+            raise ApiError(422, "VALIDATION", f"wait must be one of {list(WAITS)} minutes, got {wait}", "choose 5 or 10")
+        slo, chain, _, decisions = build_plan(scenario, service)
+        ev = slo["request_path"]
+        result = weigh(ev["burn_rate"], slo["policy"]["window_days"], ev["budget_remaining"], wait, decisions)
+        return {"scenario": scenario, "service": service, "burn_rate": ev["burn_rate"],
+                "cause_confidence": chain.confidence, **asdict(result)}
 
     @app.post("/scenarios/{scenario}/plans", status_code=201)
     def record_plan(scenario: str, body: EvaluationRequest, service: str = "payments-api"):
