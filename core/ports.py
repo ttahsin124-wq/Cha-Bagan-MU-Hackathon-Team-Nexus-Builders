@@ -1,0 +1,16 @@
+"""Driven ports the core depends on. Adapters implement them (hexagonal architecture, Section 19)."""
+from datetime import datetime
+from typing import Protocol
+
+from core.model import MetricSample, Request
+
+
+class ObservationStore(Protocol):
+    def window(self, scenario: str) -> tuple[datetime, datetime] | None: ...
+    def requests(self, scenario: str) -> list[Request]: ...
+    def metrics(self, scenario: str) -> list[MetricSample]: ...
+
+
+class AuditStore(Protocol):
+    def append_event(self, entity_id: str, event_type: str, actor: str, note: dict) -> dict: ...
+    def events(self, entity_id: str) -> list[dict]: ...
