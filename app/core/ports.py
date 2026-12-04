@@ -42,3 +42,18 @@ class Remediation(Protocol):
 class Clock(Protocol):
     """Every age (e.g. "changed 22 min ago") is measured from this, never from the wall clock directly."""
     def now(self, scenario: str) -> datetime: ...
+
+
+class ReasoningError(Exception):
+    """The reasoning adapter gave no usable answer (network, timeout, not JSON, circuit open): fall back to rules."""
+
+
+class Reasoner(Protocol):
+    """A model that PROPOSES an attribution from an evidence bundle. It never writes state and never approves:
+    app/core/attribution/guard.py decides what is believed. Returns (answer, meta: model, ms, tokens)."""
+    name: str
+    model: str
+
+    def propose_attribution(self, service: str, bundle: dict) -> tuple[dict, dict]: ...
+
+    def status(self) -> dict: ...

@@ -3,6 +3,7 @@
 Judges edit this file live, so every mistake becomes a clear ValueError (shown on the page as
 CONFIG_INVALID). Only a service that is not in the file raises KeyError (shown as NOT_FOUND).
 """
+import os
 import re
 from pathlib import Path
 
@@ -123,3 +124,14 @@ def load_safety(path: str | Path = "app/config/safety.yaml") -> SafetyPolicy:
     return SafetyPolicy(cfg["emergency_pattern"], minutes, cfg["automation_principals"], level, radius,
                         {r: tuple(map(str, k)) for r, k in repos.items()}, tuple(map(str, ladder)),
                         tuple(map(str, approvers)), attempts)
+
+
+def load_env_file(path: str | Path = ".env") -> None:
+    """KEY=VALUE lines from the git-ignored .env into the environment; a variable already set always wins."""
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() and not key.lstrip().startswith("#"):
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
