@@ -1,11 +1,12 @@
-"""SQLite implementation of ObservationStore and AuditStore. Survives restarts.
+"""SQLite implementation of ObservationStore, EvidenceStore and AuditStore. Survives restarts.
 shortcut: SQLite file instead of Postgres because Docker is not installed yet; swap when deploy/ exists."""
 import json
 import sqlite3
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from core.model import MetricSample, Request
+from core.model import Change, LogLine, MetricSample, Request, Span
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scenarios (id TEXT PRIMARY KEY, title TEXT, start_utc TEXT, end_utc TEXT);
@@ -13,6 +14,7 @@ CREATE TABLE IF NOT EXISTS requests (scenario TEXT, id TEXT, ts_utc TEXT, route 
   attempt_number INT, is_canary INT, mesh_rejected INT, latency_ms INT, PRIMARY KEY (scenario, id));
 CREATE TABLE IF NOT EXISTS metrics (scenario TEXT, id TEXT, name TEXT, labels TEXT, value REAL,
   PRIMARY KEY (scenario, id));
+CREATE TABLE IF NOT EXISTS evidence (scenario TEXT, id TEXT, kind TEXT, body TEXT, PRIMARY KEY (scenario, id));
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity_id TEXT, event_type TEXT,
   actor TEXT, ts_utc TEXT, note TEXT);
 -- events is append-only: no UPDATE or DELETE anywhere in this codebase.
@@ -38,6 +40,9 @@ class SqliteStore:
                  r.is_canary, r.mesh_rejected, r.latency_ms) for r in fx.requests])
             self.db.executemany("INSERT OR IGNORE INTO metrics VALUES (?,?,?,?,?)", [
                 (fx.scenario, m.id, m.name, json.dumps(m.labels), m.value) for m in fx.metrics])
+            self.db.executemany("INSERT OR IGNORE INTO evidence VALUES (?,?,?,?)", [
+                (fx.scenario, x.id, kind, json.dumps(asdict(x), default=str))
+                for kind, items in (("change", fx.changes), ("log", fx.logs), ("span", fx.spans)) for x in items])
             return self.db.total_changes - before
 
     def scenarios(self) -> list[dict]:
@@ -57,6 +62,21 @@ class SqliteStore:
     def metrics(self, scenario):
         rows = self.db.execute("SELECT id, name, labels, value FROM metrics WHERE scenario=?", (scenario,))
         return [MetricSample(i, n, json.loads(lb), v) for i, n, lb, v in rows]
+
+    def _evidence(self, scenario, kind):
+        rows = self.db.execute("SELECT body FROM evidence WHERE scenario=? AND kind=? ORDER BY id", (scenario, kind))
+        return [json.loads(b) for (b,) in rows]
+
+    def changes(self, scenario):
+        return [Change(**{**b, "timestamp": datetime.fromisoformat(b["timestamp"])})
+                for b in self._evidence(scenario, "change")]
+
+    def logs(self, scenario):
+        return [LogLine(**{**b, "timestamp": datetime.fromisoformat(b["timestamp"])})
+                for b in self._evidence(scenario, "log")]
+
+    def spans(self, scenario):
+        return [Span(**b) for b in self._evidence(scenario, "span")]
 
     def append_event(self, entity_id, event_type, actor, note):
         ts = datetime.now(timezone.utc).isoformat()

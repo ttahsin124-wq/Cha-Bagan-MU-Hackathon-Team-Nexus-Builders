@@ -1,10 +1,10 @@
 """Loads fixtures/scenario-*.compact.json (Appendix A.2) into core records, timestamps in UTC."""
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core.model import MetricSample, Request
+from core.model import Change, LogLine, MetricSample, Request, Span
 
 
 @dataclass
@@ -15,6 +15,9 @@ class Fixture:
     end: datetime
     requests: list[Request]
     metrics: list[MetricSample]
+    changes: list[Change] = field(default_factory=list)
+    logs: list[LogLine] = field(default_factory=list)
+    spans: list[Span] = field(default_factory=list)
 
 
 def load_fixture(path: str | Path) -> Fixture:
@@ -38,4 +41,15 @@ def load_fixture(path: str | Path) -> Fixture:
     metrics = [MetricSample(m["id"], m["name"], {k: str(v) for k, v in m.get("labels", {}).items()}, float(m["value"]))
                for m in data.get("metric_series", [])]
     scenario = data.get("scenario") or path.name.split(".")[0].removeprefix("scenario-")
-    return Fixture(scenario, data.get("title", scenario), start, end, requests, metrics)
+    ev = data.get("evidence", {})  # optional: feature 2 evidence
+
+    def utc(ts):
+        return datetime.fromisoformat(ts).astimezone(timezone.utc)
+
+    changes = [Change(c["id"], c["commit"], c["author"], utc(c["timestamp"]), c["target"], c["kind"], c["field"],
+                      str(c["old"]), str(c["new"]), c["message"]) for c in ev.get("changes", [])]
+    logs = [LogLine(x["id"], utc(x["timestamp"]), x["service"], x["upstream"], int(x["status"]), x["flags"])
+            for x in ev.get("logs", [])]
+    spans = [Span(s["id"], s["trace_id"], s["service"], s["kind"], s["peer"], int(s["status"]), s["flags"])
+             for s in ev.get("spans", [])]
+    return Fixture(scenario, data.get("title", scenario), start, end, requests, metrics, changes, logs, spans)

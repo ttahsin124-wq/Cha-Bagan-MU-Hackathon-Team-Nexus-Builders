@@ -1,4 +1,4 @@
-"""FastAPI driving adapter for feature 1: "Is it really burning?" (R1)."""
+"""FastAPI driving adapter: feature 1 "Is it really burning?" (R1), feature 2 "What broke?" (R2)."""
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -9,8 +9,9 @@ from pydantic import BaseModel, Field
 
 from adapters.config import load_policy
 from adapters.sqlite_store import SqliteStore
+from core.attribute import attribute, unknown_evidence
 from core.observe import EXCLUSIONS, evaluate, evaluate_metrics
-from core.ports import AuditStore, ObservationStore
+from core.ports import AuditStore, EvidenceStore, ObservationStore
 
 WEB = Path(__file__).resolve().parent.parent / "web" / "index.html"
 
@@ -29,6 +30,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None) -> Fa
     store = SqliteStore(db_path or os.environ.get("DB_PATH", "data/ops.db"))
     observations: ObservationStore = store
     audit: AuditStore = store
+    evidence: EvidenceStore = store
     config = config_path or os.environ.get("SLO_CONFIG", "config/slo.yaml")
     app = FastAPI(title="CHA-BAGAN OPS AI")
 
@@ -101,6 +103,19 @@ def create_app(db_path: str | None = None, config_path: str | None = None) -> Fa
             "budget_consumed": ev["budget_consumed"], "paths_agree": result["paths_agree"],
         })
         return {"event": event, "evaluation": result}
+
+    @app.get("/scenarios/{scenario}/causal-chain")
+    def causal_chain(scenario: str, service: str = "payments-api"):
+        """change -> field -> flag -> signal -> span, each link citing evidence, or "insufficient evidence"."""
+        compute(scenario, service)  # same 404s as /slo for an unknown scenario or service; never guessed
+        logs, spans, changes = evidence.logs(scenario), evidence.spans(scenario), evidence.changes(scenario)
+        metrics = observations.metrics(scenario)
+        chain = attribute(service, logs, metrics, spans, changes)
+        records = {x.id: {"type": t, **asdict(x)} for t, items in
+                   (("log", logs), ("span", spans), ("change", changes), ("metric", metrics)) for x in items}
+        assert not unknown_evidence(chain, set(records)), "chain cites evidence that does not exist"
+        cited = {i for link in chain.links for i in link.evidence} | {r.id for r in chain.ruled_out}
+        return {"scenario": scenario, **asdict(chain), "evidence": {i: records[i] for i in sorted(cited)}}
 
     @app.get("/history/{entity_id}")
     def history(entity_id: str):
