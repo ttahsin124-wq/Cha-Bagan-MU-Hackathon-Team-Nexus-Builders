@@ -249,7 +249,12 @@ function render(d, chain, plan) {
     refresh();
   });
   const rp = document.getElementById("record-plan");
-  if (rp) rp.onclick = async () => { await post(`/scenarios/${current}/plans`, { actor: role() }); refresh(); };
+  if (rp) rp.onclick = async () => {
+    const r = await post(`/scenarios/${current}/plans`, { actor: role() });
+    if (r.ok) return refresh();
+    const e = await r.json();  // e.g. INVALID_TRANSITION: record the "What broke?" attribution first
+    document.getElementById("plan-error").textContent = `${e.message}. ${e.detail}`;
+  };
   const attr = document.getElementById("attribute");  // absent when there is no incident
   if (attr) attr.onclick = async () => {
     await fetch(`/scenarios/${current}/attributions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actor: "sre-demo" }) });

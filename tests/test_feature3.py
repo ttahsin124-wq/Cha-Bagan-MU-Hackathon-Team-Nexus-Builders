@@ -194,10 +194,13 @@ def test_approval_rules(api):
 
 def test_recording_the_plan_writes_the_statement_events(api):
     c = api[0]
+    assert c.post("/scenarios/G/plans", json={"actor": "sre-demo"}).json()["error"] == "INVALID_TRANSITION"
+    c.post("/scenarios/G/attributions", json={"actor": "sre-demo"})  # a plan follows an attribution
     c.post("/scenarios/G/plans", json={"actor": "sre-demo"})
     events = c.get("/history/scenario-G").json()
-    assert [e["event_type"] for e in events] == ["plan_proposed", "action_refused"]
-    assert events[1]["note"]["guard"] == "self-heal owner"
+    assert [e["event_type"] for e in events] == ["cause_attributed", "plan_proposed", "action_refused"]
+    assert events[2]["note"]["guard"] == "self-heal owner"
+    c.post("/scenarios/F/attributions", json={"actor": "sre-demo"})
     c.post("/scenarios/F/plans", json={"actor": "sre-demo"})
     req = [e for e in c.get("/history/scenario-F").json() if e["event_type"] == "approval_requested"]
     assert len(req) == 1 and len(req[0]["note"]["reasons"]) == 2

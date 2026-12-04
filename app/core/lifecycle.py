@@ -5,15 +5,15 @@ Commands check `require(state, target)` before they write; an invalid move is a 
 """
 from dataclasses import dataclass, field
 
-TRANSITIONS = {
-    "DETECTED": {"ATTRIBUTING", "ATTRIBUTED", "NEEDS_REVIEW", "PLANNING"},
+TRANSITIONS = {  # exactly the statement's Figure 5 (ADR 0001): no shortcuts
+    "DETECTED": {"ATTRIBUTING"},
     "ATTRIBUTING": {"ATTRIBUTED", "NEEDS_REVIEW"},
-    "ATTRIBUTED": {"PLANNING", "ATTRIBUTING"},
-    "NEEDS_REVIEW": {"ATTRIBUTING", "PLANNING"},  # PLANNING: a plan with only "escalate" in it
-    "PLANNING": {"AWAITING_APPROVAL", "EXECUTING", "ESCALATED", "PLANNING"},
-    "AWAITING_APPROVAL": {"EXECUTING", "NEEDS_REVIEW", "PLANNING"},
+    "ATTRIBUTED": {"PLANNING"},
+    "NEEDS_REVIEW": {"ATTRIBUTING"},  # a reviewer supplies input
+    "PLANNING": {"AWAITING_APPROVAL", "EXECUTING", "ESCALATED"},
+    "AWAITING_APPROVAL": {"EXECUTING", "NEEDS_REVIEW"},  # approval, or rejection
     "EXECUTING": {"VERIFYING", "ESCALATED"},
-    "VERIFYING": {"RESOLVED", "PLANNING", "ESCALATED", "VERIFYING"},
+    "VERIFYING": {"RESOLVED", "PLANNING", "ESCALATED"},
     "RESOLVED": {"ATTRIBUTING"},  # reopen
     "ESCALATED": {"PLANNING"},  # a human resumes ownership
 }
@@ -21,7 +21,7 @@ TRANSITIONS = {
 # event type -> state it moves the incident to (events not listed record facts and leave the state alone)
 EVENT_STATE = {
     "cause_attributed": "ATTRIBUTED", "cause_declined": "NEEDS_REVIEW",
-    "plan_proposed": "PLANNING", "approval_requested": "AWAITING_APPROVAL",
+    "plan_proposed": "PLANNING", "approval_requested": "AWAITING_APPROVAL", "plan_rejected": "NEEDS_REVIEW",
     "action_submitted": "EXECUTING", "action_executed": "VERIFYING",
     "recovery_verified": "VERIFYING", "recovery_failed": "PLANNING",
     "incident_escalated": "ESCALATED", "incident_resumed": "PLANNING",
@@ -63,7 +63,8 @@ def fold(events: list[dict]) -> Incident:
 
 
 def require(current: str, target: str) -> None:
-    if target not in TRANSITIONS[current]:
+    """Staying in the same state (re-recording a plan, verifying again) is not a transition."""
+    if current != target and target not in TRANSITIONS[current]:
         raise InvalidTransition(current, target)
 
 

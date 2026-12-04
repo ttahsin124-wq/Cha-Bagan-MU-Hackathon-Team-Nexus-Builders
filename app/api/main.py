@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from app.adapters.clock import make_clock
 from app.adapters.config import load_policy, load_safety
 from app.adapters.remediation.sim_cluster import SimCluster
 from app.adapters.store.sqlite import SqliteStore
@@ -16,7 +17,7 @@ from app.core.lifecycle import TRANSITIONS, InvalidTransition, fold, require, ve
 from app.core.attribution.attribute import attribute, no_incident, unknown_evidence
 from app.core.safety.chain import check, propose_plan
 from app.core.slo.compute import EXCLUSIONS, evaluate, evaluate_metrics
-from app.core.ports import ActionStore, AuditStore, EvidenceStore, ObservationStore, Remediation
+from app.core.ports import ActionStore, AuditStore, Clock, EvidenceStore, ObservationStore, Remediation
 
 WEB = Path(__file__).resolve().parents[2] / "web" / "index.html"
 
@@ -42,6 +43,12 @@ class ActionRequest(BaseModel):
     idempotency_key: str = Field(..., min_length=1, max_length=200)
 
 
+class RejectRequest(BaseModel):
+    actor: str = Field(..., min_length=1)
+    action_id: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1, max_length=2000)
+
+
 class ReasonRequest(BaseModel):
     actor: str = Field(..., min_length=1)
     reason: str = Field("", max_length=2000)
@@ -54,6 +61,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
     evidence: EvidenceStore = store
     actions: ActionStore = store
     cluster: Remediation = SimCluster(store)
+    clock: Clock = make_clock(os.environ.get("CLOCK", "fixture"), store)
     config = config_path or os.environ.get("SLO_CONFIG", "app/config/slo.yaml")
     safety_config = safety_path or os.environ.get("SAFETY_CONFIG", "app/config/safety.yaml")
     app = FastAPI(title="CHA-BAGAN OPS AI")
@@ -98,6 +106,21 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
             "overridden": set(policy.exclusions) != set(configured),
             "no_incident": no_incident(ev),  # None = an indicator crossed its threshold, so attribute
         }
+
+    def incident(scenario: str):
+        return fold(audit.events(f"scenario-{scenario}"))
+
+    def move(scenario: str, target: str):
+        """409 INVALID_TRANSITION naming the current state; nothing is written."""
+        inc = incident(scenario)
+        try:
+            require(inc.state, target)
+        except InvalidTransition as e:
+            hint = {"PLANNING": "record the attribution first (POST /scenarios/{id}/attributions)",
+                    "ATTRIBUTING": "the cause is already recorded; reopen or reject the plan to attribute again"}
+            raise ApiError(409, "INVALID_TRANSITION", f"incident is {e.current}; cannot move to {e.target}",
+                           hint.get(e.target, "the incident keeps its current state; GET /scenarios/{id}/incident shows it"))
+        return inc
 
     @app.get("/", include_in_schema=False)
     def index():
@@ -164,6 +187,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
                      "previous_value": cause["old"], "current_value": cause["new"], "change_event": cause["commit"]}
         else:
             note |= {"reason": chain["explanation"], "review_requested": True}
+        move(scenario, "ATTRIBUTING")  # from DETECTED, NEEDS_REVIEW (reviewer input) or after a reopen
         kind = "cause_attributed" if cause else "cause_declined"
         return {"event": audit.append_event(f"scenario-{scenario}", kind, body.actor, note), "chain": chain}
 
@@ -176,7 +200,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
             raise ApiError(422, "CONFIG_INVALID", f"app/config/safety.yaml: {e}", "fix the value and the plan recovers")
         if slo["no_incident"]:
             return slo, chain, policy, []
-        now = observations.window(scenario)[1]
+        now = clock.now(scenario)
         approved = {e["note"]["action_id"]: e["actor"] for e in audit.events(f"scenario-{scenario}")
                     if e["event_type"] == "approval_granted"}
         changes, controllers = evidence.changes(scenario), evidence.controllers(scenario)
@@ -188,7 +212,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         """R4: actions least to most invasive, each with its classification and its safety-chain decision."""
         slo, chain, policy, decisions = build_plan(scenario, service)
         return {"scenario": scenario, "no_incident": slo["no_incident"], "confidence": chain.confidence,
-                "decided_at": slo["window"]["end"], "autonomy_level": policy.autonomy_level,
+                "decided_at": clock.now(scenario).isoformat(), "autonomy_level": policy.autonomy_level,
                 "approvers": list(policy.approvers), "ladder": list(policy.ladder),
                 "decisions": [asdict(d) for d in decisions]}
 
@@ -199,6 +223,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         if slo["no_incident"]:
             raise ApiError(409, "NOT_BURNING", f"nothing to plan: {slo['no_incident']}",
                            "a plan is proposed only when an indicator crosses its threshold")
+        move(scenario, "PLANNING")  # only after an attribution (or a human resume / a failed recovery)
         entity = f"scenario-{scenario}"
         events = [audit.append_event(entity, "plan_proposed", body.actor, {
             "actions": [{"action_id": d.action.id, "level": d.action.level, "verdict": d.verdict} for d in decisions]})]
@@ -235,19 +260,6 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         return {"event": audit.append_event(f"scenario-{scenario}", "approval_granted", body.actor, {
             "action_id": d.action.id, "title": d.action.title, "released": holds})}
 
-    def incident(scenario: str):
-        return fold(audit.events(f"scenario-{scenario}"))
-
-    def move(scenario: str, target: str):
-        """409 INVALID_TRANSITION naming the current state; nothing is written."""
-        inc = incident(scenario)
-        try:
-            require(inc.state, target)
-        except InvalidTransition as e:
-            raise ApiError(409, "INVALID_TRANSITION", f"incident is {e.current}; cannot move to {e.target}",
-                           "the incident keeps its current state; GET /scenarios/{id}/incident shows it")
-        return inc
-
     @app.get("/scenarios/{scenario}/incident")
     def incident_view(scenario: str):
         if observations.window(scenario) is None:
@@ -256,6 +268,22 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         return {"scenario": scenario, "state": inc.state, "failed_attempts": inc.failed_attempts,
                 "verified": inc.verified, "last_executed": inc.last_executed,
                 "closures": [c["seq"] for c in inc.closures]}
+
+    @app.post("/scenarios/{scenario}/rejections", status_code=201)
+    def reject_plan(scenario: str, body: RejectRequest, service: str = "payments-api"):
+        """An approver rejects a held action: AWAITING_APPROVAL -> NEEDS_REVIEW (spec Figure 5, ADR 0001)."""
+        _, _, policy, decisions = build_plan(scenario, service)
+        if body.actor not in policy.approvers:
+            raise ApiError(403, "NOT_APPROVER", f"{body.actor} may not reject actions",
+                           f"approvers in app/config/safety.yaml: {', '.join(policy.approvers)}")
+        if not any(d.action.id == body.action_id for d in decisions):
+            raise ApiError(404, "NOT_FOUND", f"unknown action: {body.action_id}", "GET /scenarios/{id}/plan lists actions")
+        state = incident(scenario).state
+        if state != "AWAITING_APPROVAL":
+            raise ApiError(409, "INVALID_TRANSITION", f"incident is {state}; nothing is awaiting approval",
+                           "only a held action can be rejected")
+        return {"event": audit.append_event(f"scenario-{scenario}", "plan_rejected", body.actor, {
+            "action_id": body.action_id, "reason": body.reason})}
 
     @app.post("/scenarios/{scenario}/actions", status_code=202)
     def submit(scenario: str, body: ActionRequest, service: str = "payments-api"):
@@ -361,7 +389,10 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
     def reopen(scenario: str, body: ReasonRequest):
         if not body.reason.strip():
             raise ApiError(422, "VALIDATION", "reason is required to reopen", "say why the recovery did not hold")
-        inc = move(scenario, "ATTRIBUTING")
+        inc = incident(scenario)
+        if inc.state != "RESOLVED":
+            raise ApiError(409, "INVALID_TRANSITION", f"incident is {inc.state}, not RESOLVED",
+                           "only a resolved incident can be reopened")
         return {"event": audit.append_event(f"scenario-{scenario}", "incident_reopened", body.actor, {
             "reason": body.reason, "previous_closure": inc.closures[-1]["seq"] if inc.closures else None})}
 

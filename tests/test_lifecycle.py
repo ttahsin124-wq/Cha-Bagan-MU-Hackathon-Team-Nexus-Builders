@@ -40,6 +40,8 @@ def state(c, sid):
 
 
 def plan_actions(c, sid):
+    """Attribute, then plan: the spec's lifecycle allows a plan only from ATTRIBUTED."""
+    c.post(f"/scenarios/{sid}/attributions", json={"actor": "sre-demo"})
     c.post(f"/scenarios/{sid}/plans", json={"actor": "sre-demo"})
     return [d["action"]["id"] for d in c.get(f"/scenarios/{sid}/plan").json()["decisions"]]
 
@@ -81,6 +83,14 @@ def test_invalid_transition_names_both_states():
         require("DETECTED", "RESOLVED")
     assert (e.value.current, e.value.target) == ("DETECTED", "RESOLVED")
     require("VERIFYING", "RESOLVED")
+    require("PLANNING", "PLANNING")  # re-recording is not a move
+
+
+@pytest.mark.parametrize("current,target", [("DETECTED", "PLANNING"), ("NEEDS_REVIEW", "PLANNING"),
+                                            ("ATTRIBUTED", "ATTRIBUTING"), ("AWAITING_APPROVAL", "PLANNING")])
+def test_no_shortcuts_outside_the_statement_lifecycle(current, target):
+    with pytest.raises(InvalidTransition):
+        require(current, target)
 
 
 def test_verify_judges_cause_and_symptom_separately():
@@ -95,7 +105,6 @@ def test_verify_judges_cause_and_symptom_separately():
 
 def test_full_chain_a_to_resolved_with_budget(env):
     c, store, _ = env
-    c.post("/scenarios/A/attributions", json={"actor": "sre-demo"})
     rollback = approved_rollback(c, "A")
     assert rollback.startswith("rollback:")
     r = submit(c, "A", rollback, "k-a1")
@@ -237,3 +246,46 @@ def test_outcome_is_recorded_once_even_if_two_workers_race(env):
     first = store.complete_outbox(seq, [("scenario-A", "action_executed", "worker", {})])
     second = store.complete_outbox(seq, [("scenario-A", "action_executed", "worker", {})])
     assert (first, second) == (True, False)
+
+
+def test_plan_needs_an_attribution_and_a_declined_cause_needs_review(env):
+    c, _, _ = env
+    assert c.post("/scenarios/A/plans", json={"actor": "sre-demo"}).json()["error"] == "INVALID_TRANSITION"
+    c.post("/scenarios/P/attributions", json={"actor": "sre-demo"})  # insufficient evidence
+    assert state(c, "P") == "NEEDS_REVIEW"
+    assert c.post("/scenarios/P/plans", json={"actor": "sre-demo"}).json()["error"] == "INVALID_TRANSITION"
+    c.post("/scenarios/A/attributions", json={"actor": "sre-demo"})
+    again = c.post("/scenarios/A/attributions", json={"actor": "sre-demo"})
+    assert again.status_code == 409 and "ATTRIBUTED" in again.json()["message"]
+
+
+def test_rejected_plan_goes_to_review_then_back_through_attribution(env):
+    c, _, _ = env
+    rollback = plan_actions(c, "F")[0]
+    assert state(c, "F") == "AWAITING_APPROVAL"
+    body = {"actor": "platform-demo", "action_id": rollback, "reason": "keep the emergency cap"}
+    assert c.post("/scenarios/F/rejections", json={**body, "actor": "sre-demo"}).status_code == 403
+    assert c.post("/scenarios/F/rejections", json={**body, "action_id": "nope"}).status_code == 404
+    assert c.post("/scenarios/F/rejections", json=body).status_code == 201
+    assert state(c, "F") == "NEEDS_REVIEW"
+    assert c.post("/scenarios/F/rejections", json=body).status_code == 409  # not awaiting approval any more
+    c.post("/scenarios/F/attributions", json={"actor": "sre-demo"})  # reviewer input
+    assert state(c, "F") == "ATTRIBUTED"
+
+
+def test_reopen_only_from_resolved(env):
+    c, _, _ = env
+    r = c.post("/scenarios/A/reopen", json={"actor": "sre-demo", "reason": "x"})
+    assert r.status_code == 409 and r.json()["error"] == "INVALID_TRANSITION"
+
+
+def test_age_comes_from_the_clock_port(env, monkeypatch, tmp_path):
+    """CLOCK=system: a 20-min-old change measured against today's wall clock is old, so A is no longer held for it."""
+    c, _, _ = env
+    held = c.get("/scenarios/A/plan").json()["decisions"][0]
+    assert held["verdict"] == "HELD"
+    monkeypatch.setenv("CLOCK", "system")
+    db = tmp_path / "ops.db"
+    live = TestClient(create_app(str(db), str(HERE / "slo.test.yaml"), str(HERE / "safety.test.yaml")))
+    d = live.get("/scenarios/A/plan").json()["decisions"][0]
+    assert {g["guard"]: g["status"] for g in d["guards"]}["recent human change"] == "pass"
