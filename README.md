@@ -292,6 +292,7 @@ python -m pytest -q                         # run the tests
 | `SLO_CONFIG` | environment | `app/config/slo.yaml` | Path to the SLO config |
 | `emergency_pattern`, `recent_human_minutes`, `autonomy_level`, `max_auto_blast_radius`, `approvers`, `repositories`, `ladder` | `app/config/safety.yaml` | `^EMERGENCY-`, `30`, `L2`, `1`, `[platform-demo, em-demo]` | The safety chain policy (F3); a broken value is `422 CONFIG_INVALID` with the key to fix |
 | `max_verify_attempts` | `app/config/safety.yaml` | `2` | Failed recoveries before the incident escalates to a human (never loops) |
+| `CLOCK` | environment | `fixture` | Where "now" comes from for every age check: `fixture` = end of the observed window (same data, same answer), `system` = wall clock |
 | `SAFETY_CONFIG` | environment | `app/config/safety.yaml` | Path to the safety policy |
 | `REASONING_ADAPTER`, `LLM_API_KEY` | `.env` | (planned) | AI adapter choice and key; `.env` is git-ignored and a `.env.example` with placeholder values ships with the LLM adapter |
 
@@ -318,7 +319,7 @@ The config file is read on every request, so edits apply without a restart and w
 
 The console can plan and approve, but has no execute or close buttons yet, so use the API page at `http://127.0.0.1:8000/docs`, with `python -m app.worker` running.
 
-1. `POST /scenarios/F/plans` → the rollback is **HELD**: an `EMERGENCY-` commit by a human 22 min ago.
+1. `POST /scenarios/F/attributions`, then `POST /scenarios/F/plans` → the rollback is **HELD**: an `EMERGENCY-` commit by a human 22 min ago. (A plan without an attribution is `409 INVALID_TRANSITION`: the lifecycle follows the statement exactly.)
 2. `POST /scenarios/F/actions` with `{"actor": "auto-agent", "action_id": "<rollback id from GET /scenarios/F/plan>", "idempotency_key": "revert-ledger-maxconn"}` → **409 `APPROVAL_MISSING`**, naming the approver role and the human.
 3. `POST /scenarios/F/approvals` as `platform-demo`, then send step 2 again → **202**; the worker executes it.
 4. Send the same request a third time → **200 `replayed: true`** with the original outcome; nothing is applied twice.
@@ -362,11 +363,11 @@ flowchart LR
 | Pattern | Used for | Status |
 |---|---|---|
 | Strategy | Exclusion rules, chosen by config | ✅ |
-| Ports and Adapters | `ObservationStore`, `AuditStore`, `EvidenceStore`, `ActionStore`, `Remediation` ports; SQLite, fixture and simulated-cluster adapters | ✅ (more ports planned: metrics, logs, traces, reasoning, notification, clock) |
+| Ports and Adapters | `ObservationStore`, `AuditStore`, `EvidenceStore`, `ActionStore`, `Remediation`, `Clock` ports; SQLite, fixture, simulated-cluster and clock adapters | ✅ (more ports planned: metrics, logs, traces, reasoning, notification) |
 | Event Sourcing (append-only) | History and audit; UPDATE and DELETE are blocked by database triggers; incident state is folded from events (`fold`) | ✅ |
 | Anti-Corruption Layer | Fixture format translated at the boundary (`app/adapters/telemetry/fixture.py`) | ✅ (model output: planned) |
 | Chain of Responsibility | Safety chain (F3): 8 guards in a fixed order, `app/core/safety/chain.py` | ✅ |
-| State | Incident lifecycle, `app/core/lifecycle.py`: `TRANSITIONS` + `require()` → `409 INVALID_TRANSITION` | ✅ |
+| State | Incident lifecycle, `app/core/lifecycle.py`: `TRANSITIONS` is exactly the statement's Figure 5 ([ADR 0001](docs/adr/0001-lifecycle-follows-the-statement.md)); `require()` → `409 INVALID_TRANSITION` | ✅ |
 | Command | Each action is a stored command with an idempotency key (F9) | ✅ (revert-PR saga, F5: ⏳) |
 | Transactional Outbox | Action + outbox row + event in one transaction; `app/worker/` records each outcome exactly once | ✅ |
 | Circuit Breaker | LLM falls back to rules (F11) | ⏳ |
@@ -436,7 +437,8 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2: `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, cause, no_incident, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence`. `cause` names object, field, old/new value and commit when supported. A 503 with no Envoy flag is a *genuine upstream error* and is never blamed on a mesh field. When nothing is missing for one link it checks the rest, so `missing` lists every gap (scenario P, blind spot). `no_incident` is set when no window crossed its threshold (B: the canary; C: the rate limiter): nothing is attributed. Read-only |
 | `POST` | `/scenarios/{id}/attributions` | F2: body `{actor}`. Writes `cause_attributed` (with object, field, previous/current value, change event, evidence ids, ruled-out ids) or `cause_declined` (with the reason and `review_requested: true`) to history. `409 NOT_BURNING` when `no_incident` is set |
 | `GET` | `/scenarios/{id}/plan` | F3: `{no_incident, confidence, decided_at, autonomy_level, approvers, ladder, decisions: [{action: {id, level, title, idempotency, reversible, reversibility, blast_radius, blast_scope, ...}, verdict: ALLOWED\|HELD\|REFUSED, reason, guards: [{guard, status: pass\|hold\|refuse\|not checked, reason}]}]}`. Read-only |
-| `POST` | `/scenarios/{id}/plans` | F3: body `{actor}`. Writes `plan_proposed`, then `approval_requested` per HELD action and `action_refused` per REFUSED action. `409 NOT_BURNING` |
+| `POST` | `/scenarios/{id}/plans` | F3: body `{actor}`. Writes `plan_proposed`, then `approval_requested` per HELD action and `action_refused` per REFUSED action. `409 NOT_BURNING`; `409 INVALID_TRANSITION` unless the cause was attributed first (ADR 0001) |
+| `POST` | `/scenarios/{id}/rejections` | Body `{actor, action_id, reason}`. An approver rejects a held action: AWAITING_APPROVAL → NEEDS_REVIEW, then attribution runs again (statement Figure 5, ADR 0001). `403`, `404`, `409` |
 | `POST` | `/scenarios/{id}/approvals` | F3: body `{actor, action_id}`. Writes `approval_granted` and releases the holds. `403 NOT_APPROVER` (role not in `approvers`), `404` unknown action, `409 ACTION_REFUSED` (a refusal cannot be approved), `409 APPROVAL_NOT_NEEDED`; approving again returns `200` with no new event |
 | `GET` | `/scenarios/{id}/incident` | F9/F10: `{state, failed_attempts, verified, last_executed, closures}`, folded from history |
 | `POST` | `/scenarios/{id}/actions` | F9: body `{actor, action_id, idempotency_key}`. Checks in order: fields (422) → ids (404) → idempotency (same key = `200 {replayed: true, outcome}` + `action_replayed`; key used for another action = `409 IDEMPOTENCY_KEY_REUSED`) → approval (`409 APPROVAL_MISSING`, names approvers and the human) → state (`409 INVALID_TRANSITION`) → safety chain (`409` named after the refusing guard, e.g. `SELF_HEAL_OWNER`, `AUTONOMY_LEVEL`). Refusals are recorded as `action_rejected`. Success: `202`, action + outbox row + `action_submitted` in one transaction; the worker writes `action_executed` |
@@ -528,9 +530,9 @@ app/
     safety/      chain.py (recovery ladder + 8-guard safety chain)
     lifecycle.py state machine folded from events, verify()
                  planned: blast/, saga.py, agent/
-  adapters/      config.py, telemetry/fixture.py, store/sqlite.py (events, actions, outbox)
+  adapters/      config.py, clock.py, telemetry/fixture.py, store/sqlite.py (events, actions, outbox)
     remediation/ sim_cluster.py (simulated cluster; idempotent apply)
-                 planned: changes/, reasoning/ (llm, rules, fault), remediation/git_pr, clock.py, notify.py
+                 planned: changes/, reasoning/ (llm, rules, fault), remediation/git_pr, notify.py
   api/           main.py (FastAPI, IncidentCommand driving adapter)
   config/        slo.yaml, safety.yaml
   worker/        runner.py, __main__.py (outbox consumer; agent runner planned)
@@ -541,7 +543,7 @@ tests/           unit, feature and architecture tests
 infra/           planned: docker-compose (postgres, otel-collector, prometheus, loki, tempo, haproxy, api x2, worker)
 .github/         workflows/tests.yml (runs the tests on every push)
 requirements.txt pinned dependency versions
-docs/            problem-statement.md, spec-decisions.md   planned: adr/, c4/
+docs/            problem-statement.md, spec-decisions.md, adr/0001   planned: more ADRs, c4/
 ```
 
 ## 15. Known limitations
