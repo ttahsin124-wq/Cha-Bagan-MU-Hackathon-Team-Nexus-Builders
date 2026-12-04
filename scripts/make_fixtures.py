@@ -3,8 +3,9 @@
 Writes fixtures/synthetic/scenario-X.compact.json in the Appendix A.2 compact format, using the
 counts from docs/problem-statement.md Appendix A.3-A.5 (Part I reading). Metric series are derived
 from the same rows, so the request path and the metric path must agree.
-shortcut: logs, traces and config revisions are not generated yet; add them for feature 2, or
-replace this folder with the official fixtures/ when the organisers' files are available.
+Feature 2 evidence (config changes, proxy log lines, trace spans, signal metrics) exists for A and C only.
+B and D have none on purpose: their causal chain must answer "insufficient evidence".
+shortcut: synthetic evidence; replace this folder with the official fixtures/ when the organisers' files are available.
 
 Usage: python -m scripts.make_fixtures [out_dir] [seed]
 """
@@ -12,6 +13,7 @@ import json
 import random
 import sys
 from collections import Counter
+from datetime import datetime, timedelta
 from pathlib import Path
 
 START, END, RPS = "2026-12-03T02:00:00+06:00", "2026-12-03T02:05:00+06:00", 100
@@ -26,6 +28,49 @@ SCENARIOS = {
     "D": ("Retries amplified it", [(1200, "error", False, False, 2), (28800, "success", False, False, 0)]),
 }
 
+# Feature 2: per scenario -> failing flag, status, upstream, (signal metric, value), noise flags, changes.
+# Change tuple: (commit, author, seconds before window start, target, kind, field, old, new, message).
+EVIDENCE = {
+    "A": ("UO", 503, "ledger-service", ("upstream_rq_pending_overflow", 4260), {"UH": 2}, [
+        ("a41f9c2", "rafi.ahmed", 900, "ledger-service", "DestinationRule",
+         "trafficPolicy.connectionPool.tcp.maxConnections", "200", "20", "tune ledger pool for cost"),
+        ("c77d2e1", "tania.roy", 300, "fx-rates-cache", "DestinationRule",  # right mechanism, wrong name
+         "trafficPolicy.connectionPool.tcp.maxConnections", "100", "50", "shrink fx cache pool"),
+        ("9e1b7d0", "nadia.karim", 180, "ledger-service", "DestinationRule",  # most recent, wrong mechanism
+         "trafficPolicy.loadBalancer.simple", "ROUND_ROBIN", "LEAST_REQUEST", "switch LB policy"),
+    ]),
+    "C": ("RL", 429, "payments-api", ("http_local_rate_limit_rate_limited", 9000), {}, [
+        ("5d3e8a1", "sumaiya.alam", 1200, "payments-api", "EnvoyFilter",
+         "local_rate_limit.token_bucket.max_tokens", "1000", "300", "tighten edge limit before sale"),
+    ]),
+}
+
+
+def _at(seconds):
+    return (datetime.fromisoformat(START) + timedelta(seconds=seconds)).isoformat()
+
+
+def evidence(sid):
+    if sid not in EVIDENCE:
+        return {}, []
+    flag, status, upstream, signal, noise, changes = EVIDENCE[sid]
+    svc = "payments-api"
+    lines = [(flag, status)] * 30 + [(f, 503) for f, n in noise.items() for _ in range(n)]
+    logs = [{"id": f"LOG-{i:03d}", "timestamp": _at(i * 9), "service": svc, "upstream": upstream,
+             "status": st, "flags": f} for i, (f, st) in enumerate(lines, start=1)]
+    kind = "SERVER" if flag == "RL" else "CLIENT"  # RL sheds inbound at the edge; UO fails on the outbound call
+    spans = [{"id": f"SPN-{i:03d}", "trace_id": f"trace-{i:03d}", "service": svc, "kind": kind, "peer": upstream,
+              "status": status, "flags": flag} for i in range(1, 4)]
+    if upstream != svc:  # one healthy trace that did reach the upstream
+        spans += [{"id": "SPN-004", "trace_id": "trace-ok", "service": svc, "kind": "CLIENT", "peer": upstream,
+                   "status": 200, "flags": "-"},
+                  {"id": "SPN-005", "trace_id": "trace-ok", "service": upstream, "kind": "SERVER", "peer": svc,
+                   "status": 200, "flags": "-"}]
+    chg = [{"id": f"CHG-{i:03d}", "commit": c, "author": a, "timestamp": _at(-ago), "target": t, "kind": k,
+            "field": f, "old": o, "new": n, "message": m}
+           for i, (c, a, ago, t, k, f, o, n, m) in enumerate(changes, start=1)]
+    return {"changes": chg, "logs": logs, "spans": spans}, [(signal[0], {"cluster": upstream}, signal[1])]
+
 
 def build(groups, seed):
     firsts = [g for count, *g in groups for _ in range(count)]
@@ -39,7 +84,7 @@ def build(groups, seed):
     return rows
 
 
-def metrics(rows):
+def metrics(rows, extra=()):
     """Edge counters (first attempts) labelled so each exclusion applies on the metric path too."""
     total, errors, attempts = Counter(), Counter(), Counter()
     for _, _, svc, outcome, attempt, canary, rejected, _ in rows:
@@ -63,6 +108,8 @@ def metrics(rows):
         add("http_requests_errors_total", {"rollout": rollout, "rate_limited": limited, "status": status}, v)
     add("upstream_rq_total", {"cluster": "ledger-service"}, attempts["first"] + attempts["retry"])
     add("upstream_rq_retry", {"cluster": "ledger-service"}, attempts["retry"])
+    for name, labels, value in extra:
+        add(name, labels, value)
     return series
 
 
@@ -74,13 +121,15 @@ def main(out_dir="fixtures/synthetic", seed=0):
     for i, (sid, (title, groups)) in enumerate(SCENARIOS.items()):
         rows = build(groups, int(seed) * 100 + i)
         name = f"scenario-{sid}.compact.json"
+        ev, signals = evidence(sid)
         (out / name).write_text(json.dumps({
             "scenario": sid, "title": title, "synthetic": True, "seed": int(seed),
             "window": {"start": START, "end": END},
             "notes": ["id is derived: REQ- + one-based row position, zero-padded to 5 digits",
                       "timestamp is integer seconds after window.start"],
             "request_observations": {"columns": COLUMNS, "rows": rows},
-            "metric_series": metrics(rows),
+            "metric_series": metrics(rows, signals),
+            "evidence": ev,
         }, separators=(",", ":")), encoding="utf-8")
         index.append({"id": sid, "title": title, "file": name, "request_observations": len(rows)})
     (out / "index.json").write_text(json.dumps({"synthetic": True, "scenarios": index}, indent=2), encoding="utf-8")
