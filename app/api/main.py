@@ -1,8 +1,11 @@
 """FastAPI driving adapter: feature 1 "Is it really burning?" (R1), feature 2 "What broke?" (R2),
 feature 3 "Is it safe to act?" (R4 plan + safety chain, R5 idempotent execution, R6 verify and close)."""
 import os
+import re
 import sqlite3
+import threading
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -10,14 +13,20 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.adapters.clock import make_clock
-from app.adapters.config import load_policy, load_safety
+from app.adapters.config import load_env_file, load_policy, load_safety
+from app.adapters.reasoning import make_reasoner
 from app.adapters.remediation.sim_cluster import SimCluster
+from app.adapters.telemetry.fixture import parse_fixture
+from app.adapters.telemetry.generate import incident_fixture
 from app.adapters.store.sqlite import SqliteStore
 from app.core.lifecycle import TRANSITIONS, InvalidTransition, fold, require, verify
 from app.core.attribution.attribute import attribute, no_incident, unknown_evidence
+from app.core.attribution.guard import bundle, check_proposal, reconcile, suspected_injection
 from app.core.safety.chain import check, propose_plan
 from app.core.slo.compute import EXCLUSIONS, evaluate, evaluate_metrics
-from app.core.ports import ActionStore, AuditStore, Clock, EvidenceStore, ObservationStore, Remediation
+from app.core.model import Change, LogLine, MetricSample, Span
+from app.core.ports import (ActionStore, AuditStore, Clock, EvidenceStore, ObservationStore, Reasoner, ReasoningError,
+                            Remediation)
 
 WEB = Path(__file__).resolve().parents[2] / "web" / "index.html"
 
@@ -25,6 +34,89 @@ WEB = Path(__file__).resolve().parents[2] / "web" / "index.html"
 class ApiError(Exception):
     def __init__(self, status: int, error: str, message: str, detail: str):
         self.status, self.body = status, {"error": error, "message": message, "detail": detail}
+
+
+# --- user-supplied evidence for POST /reasoning/try (the shape GET /scenarios/{id}/reasoning-input returns) ---
+class LogIn(BaseModel):
+    id: str = Field(..., min_length=1, max_length=100)
+    time: datetime
+    upstream: str = Field(..., min_length=1, max_length=200)
+    status: int
+    flags: str = Field(..., max_length=20)
+
+
+class MetricIn(BaseModel):
+    id: str = Field(..., min_length=1, max_length=100)
+    name: str = Field(..., min_length=1, max_length=200)
+    labels: dict[str, str] = {}
+    value: float
+
+
+class SpanIn(BaseModel):
+    id: str = Field(..., min_length=1, max_length=100)
+    trace_id: str = Field(..., max_length=100)
+    service: str = Field(..., max_length=200)
+    kind: str = Field(..., max_length=20)
+    peer: str = Field(..., max_length=200)
+    status: int
+    flags: str = Field(..., max_length=20)
+
+
+class ChangeIn(BaseModel):
+    id: str = Field(..., min_length=1, max_length=100)
+    commit: str = Field(..., min_length=1, max_length=64)
+    author: str = Field(..., max_length=200)
+    time: datetime
+    kind: str = Field(..., max_length=100)
+    target: str = Field(..., min_length=1, max_length=200)
+    field: str = Field(..., min_length=1, max_length=300)
+    old: str = Field(..., max_length=200)
+    new: str = Field(..., max_length=200)
+    message: str = Field("", max_length=2000)  # untrusted text: wrapped for the model, never followed
+
+
+class TryRequest(BaseModel):
+    """Limits keep one request's model cost bounded."""
+    service: str = Field(..., min_length=1, max_length=200)
+    failing_logs: list[LogIn] = Field(..., max_length=200)
+    metrics: list[MetricIn] = Field([], max_length=100)
+    spans: list[SpanIn] = Field([], max_length=100)
+    changes: list[ChangeIn] = Field([], max_length=50)
+
+
+def _utc(d: datetime) -> datetime:
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)  # a time without a zone is read as UTC
+
+
+# --- a new incident from the console form (POST /scenarios/generate) -----------------------------------------
+class ChangeForm(BaseModel):
+    commit: str = Field(..., pattern=r"^[0-9a-f]{4,40}$")
+    author: str = Field(..., min_length=1, max_length=100)
+    minutes_ago: int = Field(..., ge=0, le=60 * 24 * 30)  # before the end of the window, when the decision is taken
+    kind: str = Field("DestinationRule", min_length=1, max_length=100)
+    target: str = Field(..., min_length=1, max_length=200)
+    field: str = Field(..., min_length=1, max_length=300)
+    old: str = Field(..., max_length=200)
+    new: str = Field(..., max_length=200)
+    message: str = Field("", max_length=2000)  # untrusted text
+
+
+class IncidentForm(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    total: int = Field(30000, ge=100, le=100_000)  # first-attempt requests in the 5-minute window
+    errors: int = Field(0, ge=0)  # user-visible failures
+    canary_errors: int = Field(0, ge=0)
+    rate_limited: int = Field(0, ge=0)  # shed by the mesh's local rate limit (429)
+    retried_errors: int = Field(0, ge=0)  # failures that were retried twice
+    flag: str = Field("UO", pattern=r"^(UO|UH|UT|URX|RL|-)$")
+    status: int = Field(503, ge=400, le=599)
+    upstream: str = Field("ledger-service", min_length=1, max_length=200)
+    log_lines: int = Field(30, ge=0, le=200)
+    signal_value: int = Field(0, ge=0)  # 0 = the failure mode's metric is missing (a blind spot)
+    traced: bool = True
+    self_heal: bool = False
+    recovery_errors: int = Field(0, ge=0)  # errors in the window after rolling the first change back
+    changes: list[ChangeForm] = Field([], max_length=20)
 
 
 class EvaluationRequest(BaseModel):
@@ -54,7 +146,8 @@ class ReasonRequest(BaseModel):
     reason: str = Field("", max_length=2000)
 
 
-def create_app(db_path: str | None = None, config_path: str | None = None, safety_path: str | None = None) -> FastAPI:
+def create_app(db_path: str | None = None, config_path: str | None = None, safety_path: str | None = None,
+               reasoner: Reasoner | None = None) -> FastAPI:
     store = SqliteStore(db_path or os.environ.get("DB_PATH", "data/ops.db"))
     observations: ObservationStore = store
     audit: AuditStore = store
@@ -62,6 +155,9 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
     actions: ActionStore = store
     cluster: Remediation = SimCluster(store)
     clock: Clock = make_clock(os.environ.get("CLOCK", "fixture"), store)
+    reasoner = reasoner or make_reasoner()  # None = rules only (REASONING_ADAPTER=rules or no NVIDIA_API_KEY)
+    answers = {}  # (scenario, service) -> (chain, reasoning): the model is asked once, not on every 2 s poll
+    asking = threading.Lock()
     config = config_path or os.environ.get("SLO_CONFIG", "app/config/slo.yaml")
     safety_config = safety_path or os.environ.get("SAFETY_CONFIG", "app/config/safety.yaml")
     app = FastAPI(title="CHA-BAGAN OPS AI")
@@ -134,6 +230,40 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
     def scenarios():
         return store.scenarios()
 
+    def add_scenario(data: dict) -> dict:
+        """Every new incident enters here, whichever way it came. Never overwrites: ids and history stay unique."""
+        sid = str(data.get("scenario", ""))
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", sid):
+            raise ApiError(422, "VALIDATION", f"scenario id {sid!r} is invalid", "use 1-40 letters, digits, - or _")
+        if observations.window(sid) is not None:
+            raise ApiError(409, "SCENARIO_EXISTS", f"scenario {sid} already exists",
+                           "choose another id; an existing incident and its history are never overwritten")
+        rows = (data.get("request_observations") or {}).get("rows") or []
+        if not 1 <= len(rows) <= 300_000:
+            raise ApiError(422, "VALIDATION", f"{len(rows)} request rows", "a scenario needs 1 to 300,000 rows")
+        try:
+            fx = parse_fixture(data)
+        except (KeyError, ValueError, TypeError, AttributeError) as e:
+            raise ApiError(422, "VALIDATION", f"not a compact fixture document: {type(e).__name__}: {e}"[:300],
+                           "the format is statement Appendix A.2: window, request_observations, metric_series, evidence")
+        return {"scenario": sid, "title": fx.title, "records": store.ingest(fx)}
+
+    @app.post("/scenarios", status_code=201)
+    def upload_scenario(data: dict):
+        """A compact fixture document (statement Appendix A.2), e.g. an organiser's file, becomes a new scenario."""
+        return add_scenario(data)
+
+    @app.post("/scenarios/generate", status_code=201)
+    def generate_scenario(form: IncidentForm):
+        """A new incident from counts and changes: request rows, metrics, logs, spans and controller are derived."""
+        failing = form.errors + form.canary_errors + form.rate_limited + form.retried_errors
+        if failing > form.total:
+            raise ApiError(422, "VALIDATION", f"{failing} failing requests is more than the total {form.total}",
+                           "errors + canary_errors + rate_limited + retried_errors must not exceed total")
+        taken = {s["id"] for s in store.scenarios()}
+        sid = next(f"U{i}" for i in range(1, len(taken) + 2) if f"U{i}" not in taken)
+        return add_scenario(incident_fixture(sid, form.model_dump()))
+
     @app.get("/scenarios/{scenario}/slo")
     def slo(scenario: str, service: str = "payments-api", exclusions: str | None = None):
         """exclusions: comma-separated rule names to apply instead of the config; empty string = none."""
@@ -156,20 +286,81 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         slo = compute(scenario, service)  # same 404s as /slo for an unknown scenario or service; never guessed
         logs, spans, changes = evidence.logs(scenario), evidence.spans(scenario), evidence.changes(scenario)
         metrics = observations.metrics(scenario)
-        chain = attribute(service, logs, metrics, spans, changes)
+        chain, reasoning = attribute(service, logs, metrics, spans, changes), {"adapter": "rules", "used": "rules"}
+        if reasoner and not slo["no_incident"]:
+            chain, reasoning = reason(scenario, service, logs, metrics, spans, changes, chain)
         records = {x.id: {"type": t, **asdict(x)} for t, items in
                    (("log", logs), ("span", spans), ("change", changes), ("metric", metrics)) for x in items}
         assert not unknown_evidence(chain, set(records)), "chain cites evidence that does not exist"
-        return slo, chain, records
+        return slo, chain, records, reasoning
+
+    def reason(scenario, service, logs, metrics, spans, changes, rules):
+        """The model proposes, the guardrails check, the rules must agree. A failed call is not cached, so the
+        circuit breaker counts it; a guarded answer is cached for the process."""
+        with asking:
+            if (scenario, service) in answers:
+                return answers[(scenario, service)]
+            info = {"adapter": reasoner.name, "model": reasoner.model,
+                    "injection_suspected": suspected_injection(changes)}
+            chain, verdict = judge(service, logs, metrics, spans, changes, rules)
+            if verdict.get("error"):
+                return chain, info | verdict  # not cached: the circuit breaker counts the failure
+            answers[(scenario, service)] = chain, info | verdict
+            return answers[(scenario, service)]
+
+    def judge(service, logs, metrics, spans, changes, rules):
+        """Ask the model, check its answer with the guardrails, keep it only where the rules agree."""
+        try:
+            answer, meta = reasoner.propose_attribution(service, bundle(service, logs, metrics, spans, changes))
+        except ReasoningError as e:
+            return rules, {"used": "rules", "outcome": "model unavailable: rules used", "error": str(e)}
+        model, violations = check_proposal(service, answer, logs, metrics, spans, changes)
+        chain = reconcile(model, rules) if model else rules
+        outcome = ("rejected by guardrails: rules used" if violations else
+                   "accepted: agrees with the rules" if chain is model and model.confidence == "supported" else
+                   "the model declined: sent to review" if chain is model else
+                   "model and rules disagree: sent to review")
+        return chain, meta | {"used": "model" if chain is model else "rules", "outcome": outcome,
+                              "violations": violations, "proposal": answer}
+
+    @app.get("/scenarios/{scenario}/reasoning-input")
+    def reasoning_input(scenario: str, service: str = "payments-api"):
+        """Exactly what the model is shown for this scenario: a starting point to edit for POST /reasoning/try."""
+        compute(scenario, service)  # 404 for an unknown scenario or service
+        return bundle(service, evidence.logs(scenario), observations.metrics(scenario), evidence.spans(scenario),
+                      evidence.changes(scenario))
+
+    @app.post("/reasoning/try")
+    def reasoning_try(body: TryRequest):
+        """A sandbox: the same model, guardrails and rules on evidence the user writes. Nothing is stored."""
+        s = body.service
+        logs = [LogLine(x.id, _utc(x.time), s, x.upstream, x.status, x.flags) for x in body.failing_logs]
+        metrics = [MetricSample(m.id, m.name, m.labels, m.value) for m in body.metrics]
+        spans = [Span(x.id, x.trace_id, x.service, x.kind, x.peer, x.status, x.flags) for x in body.spans]
+        changes = [Change(c.id, c.commit, c.author, _utc(c.time), c.target, c.kind, c.field, c.old, c.new, c.message)
+                   for c in body.changes]
+        ids = [x.id for x in (*logs, *metrics, *spans, *changes)]
+        if len(ids) != len(set(ids)):
+            raise ApiError(422, "VALIDATION", "every evidence id must be unique",
+                           f"repeated: {sorted({i for i in ids if ids.count(i) > 1})}")
+        rules = attribute(s, logs, metrics, spans, changes)
+        view = lambda c: {"confidence": c.confidence, "explanation": c.explanation, "missing": c.missing,
+                          "cause": asdict(c.cause) if c.cause else None, "links": [asdict(x) for x in c.links]}
+        out = {"rules": view(rules), "injection_suspected": suspected_injection(changes)}
+        if reasoner is None:
+            return out | {"model": {"adapter": "rules", "outcome": "no model configured: rules only"}, "final": view(rules)}
+        with asking:  # one model call at a time, as for the scenarios
+            chain, verdict = judge(s, logs, metrics, spans, changes, rules)
+        return out | {"model": {"adapter": reasoner.name, "model": reasoner.model} | verdict, "final": view(chain)}
 
     @app.get("/scenarios/{scenario}/causal-chain")
     def causal_chain(scenario: str, service: str = "payments-api"):
         """change -> field -> flag -> signal -> span, each link citing evidence, or "insufficient evidence"."""
-        slo, chain, records = build_chain(scenario, service)
+        slo, chain, records, reasoning = build_chain(scenario, service)
         cited = {i for link in chain.links for i in link.evidence} | {r.id for r in chain.ruled_out}
         # When nothing crossed a threshold the chain is still returned, for information only (e.g. C: the shed limit).
         return {"scenario": scenario, "no_incident": slo["no_incident"], **asdict(chain),
-                "evidence": {i: records[i] for i in sorted(cited)}}
+                "evidence": {i: records[i] for i in sorted(cited)}, "reasoning": reasoning}
 
     @app.post("/scenarios/{scenario}/attributions", status_code=201)
     def record_attribution(scenario: str, body: EvaluationRequest, service: str = "payments-api"):
@@ -181,7 +372,8 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         cause = chain["cause"]
         note = {"service": service, "confidence": chain["confidence"], "failure_mode": chain["failure_mode"],
                 "evidence": sorted({i for link in chain["links"] for i in link["evidence"]}),
-                "ruled_out": [r["id"] for r in chain["ruled_out"]]}
+                "ruled_out": [r["id"] for r in chain["ruled_out"]],
+                "reasoning": {k: chain["reasoning"].get(k) for k in ("adapter", "model", "used", "outcome", "violations")}}
         if cause:
             note |= {"object_kind": cause["kind"], "object_name": cause["target"], "field": cause["field"],
                      "previous_value": cause["old"], "current_value": cause["new"], "change_event": cause["commit"]}
@@ -193,7 +385,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
 
     def build_plan(scenario: str, service: str):
         """Plan from the ladder, each action through the safety chain. Decided at the end of the observed window."""
-        slo, chain, _ = build_chain(scenario, service)
+        slo, chain, _, _ = build_chain(scenario, service)
         try:
             policy = load_safety(safety_config)  # read on every call: edits to the policy apply at once
         except ValueError as e:
@@ -406,6 +598,13 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         return {"event": audit.append_event(f"scenario-{scenario}", "incident_resumed", body.actor,
                                             {"reason": body.reason})}
 
+    @app.get("/reasoning")
+    def reasoning_status():
+        """Which reasoning adapter runs, and whether its circuit breaker has fallen back to rules only."""
+        if reasoner is None:
+            return {"adapter": "rules", "model": None, "breaker_open": False, "degraded": None}
+        return reasoner.status()
+
     @app.get("/history/{entity_id}")
     def history(entity_id: str):
         return audit.events(entity_id)
@@ -413,4 +612,5 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
     return app
 
 
+load_env_file()  # NVIDIA_API_KEY etc. from the git-ignored .env, before the app reads the environment
 app = create_app()

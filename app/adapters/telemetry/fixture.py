@@ -24,7 +24,12 @@ class Fixture:
 
 def load_fixture(path: str | Path) -> Fixture:
     path = Path(path)
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return parse_fixture(json.loads(path.read_text(encoding="utf-8")), path.name.split(".")[0].removeprefix("scenario-"))
+
+
+def parse_fixture(data: dict, default_id: str = "") -> Fixture:
+    """The compact fixture format (statement Appendix A.2) from a dict: a file, an upload or a generated incident.
+    Raises KeyError / ValueError / TypeError on a malformed document."""
     # shortcut: "window.start"/"window.end" key names inferred from statement A.1-A.2; check against the official files.
     start = datetime.fromisoformat(data["window"]["start"]).astimezone(timezone.utc)
     end = datetime.fromisoformat(data["window"]["end"]).astimezone(timezone.utc)
@@ -42,7 +47,7 @@ def load_fixture(path: str | Path) -> Fixture:
         ))
     metrics = [MetricSample(m["id"], m["name"], {k: str(v) for k, v in m.get("labels", {}).items()}, float(m["value"]))
                for m in data.get("metric_series", [])]
-    scenario = data.get("scenario") or path.name.split(".")[0].removeprefix("scenario-")
+    scenario = data.get("scenario") or default_id
     ev = data.get("evidence", {})  # optional: feature 2 evidence
 
     def utc(ts):
