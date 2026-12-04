@@ -53,6 +53,21 @@ def test_objective_change_in_config_recomputes_without_reingest(env):
     assert c.get("/scenarios/A/slo").json()["request_path"]["burn_rate"] == pytest.approx(14.2)
 
 
+@pytest.mark.parametrize("bad, expect", [
+    ("objective: 99", "between 0 and 1"), ("objective: 1.0", "between 0 and 1"),
+    ("objective: 0", "between 0 and 1"), ("exclusions: [canry]", "unknown exclusion rule")])
+def test_wrong_config_gives_a_clear_message_then_recovers(env, bad, expect):
+    c, cfg = client(env), env[1]
+    good = cfg.read_text(encoding="utf-8")
+    key = bad.split(":")[0]
+    cfg.write_text("\n".join(f"    {bad}" if line.strip().startswith(key + ":") else line
+                             for line in good.splitlines()), encoding="utf-8")
+    r = c.get("/scenarios/A/slo")
+    assert r.status_code == 422 and r.json()["error"] == "CONFIG_INVALID" and expect in r.json()["message"]
+    cfg.write_text(good, encoding="utf-8")
+    assert c.get("/scenarios/A/slo").status_code == 200
+
+
 def test_evaluation_is_audited_and_survives_restart(env):
     c = client(env)
     assert c.post("/scenarios/B/evaluations", json={"actor": "sre-demo"}).status_code == 201

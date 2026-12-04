@@ -45,7 +45,14 @@ def create_app(db_path: str | None = None, config_path: str | None = None) -> Fa
             policy = load_policy(service, config)  # read on every call: config edits recompute from stored data
         except KeyError:
             raise ApiError(404, "NOT_FOUND", f"unknown service: {service}", "services are listed in config/slo.yaml")
+        except ValueError as e:
+            raise ApiError(422, "CONFIG_INVALID", f"config/slo.yaml: {e}", "fix the value and the page recovers on its own")
         configured = policy.exclusions
+        try:
+            _ = [EXCLUSIONS[n] for n in configured]
+        except KeyError as e:
+            raise ApiError(422, "CONFIG_INVALID", f"config/slo.yaml: unknown exclusion rule {e}",
+                           f"valid rules: {', '.join(EXCLUSIONS)}")
         if exclusions is not None:
             unknown = [n for n in exclusions if n not in EXCLUSIONS]
             if unknown:
