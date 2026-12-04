@@ -4,11 +4,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from api.main import create_app
-from scripts.make_fixtures import main as make_fixtures
-from scripts.seed import seed
+from app.api.main import create_app
+from tools.make_fixtures import main as make_fixtures
+from tools.replay import seed
 
-CONFIG = Path(__file__).resolve().parent / "slo.test.yaml"  # fixed answer key; config/slo.yaml is for live edits
+CONFIG = Path(__file__).resolve().parent / "slo.test.yaml"  # fixed answer key; app/config/slo.yaml is for live edits
 
 
 @pytest.fixture(scope="module")
@@ -145,9 +145,9 @@ def test_recorded_evaluation_keeps_the_toggled_rules(env):
 
 
 def test_different_seed_shuffles_rows_but_gives_the_same_answers(tmp_path):
-    from adapters.config import load_policy
-    from adapters.fixtures.loader import load_fixture
-    from core.observe import evaluate
+    from app.adapters.config import load_policy
+    from app.adapters.telemetry.fixture import load_fixture
+    from app.core.slo.compute import evaluate
     a, b = make_fixtures(tmp_path / "s0", seed=0), make_fixtures(tmp_path / "s7", seed=7)
     fa, fb = load_fixture(a / "scenario-B.compact.json"), load_fixture(b / "scenario-B.compact.json")
     assert [r.outcome for r in fa.requests[:200]] != [r.outcome for r in fb.requests[:200]]
@@ -165,6 +165,6 @@ def test_events_table_is_append_only(env):
 
 
 def test_live_config_file_is_valid():
-    """Whatever a judge sets in config/slo.yaml, it must still load (numbers may differ from the answer key)."""
-    from adapters.config import load_policy
-    assert load_policy("payments-api", CONFIG.parent.parent / "config" / "slo.yaml").objective > 0
+    """Whatever a judge sets in app/config/slo.yaml, it must still load (numbers may differ from the answer key)."""
+    from app.adapters.config import load_policy
+    assert load_policy("payments-api", CONFIG.parent.parent / "app" / "config" / "slo.yaml").objective > 0

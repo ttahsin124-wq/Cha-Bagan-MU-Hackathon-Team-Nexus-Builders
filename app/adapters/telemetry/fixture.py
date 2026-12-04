@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core.model import Change, LogLine, MetricSample, Request, Span
+from app.core.model import Change, Controller, LogLine, MetricSample, Request, Span
 
 
 @dataclass
@@ -18,6 +18,8 @@ class Fixture:
     changes: list[Change] = field(default_factory=list)
     logs: list[LogLine] = field(default_factory=list)
     spans: list[Span] = field(default_factory=list)
+    controllers: list[Controller] = field(default_factory=list)
+    recovery: list[dict] = field(default_factory=list)  # what the indicator does after a config change (sim cluster)
 
 
 def load_fixture(path: str | Path) -> Fixture:
@@ -52,4 +54,10 @@ def load_fixture(path: str | Path) -> Fixture:
             for x in ev.get("logs", [])]
     spans = [Span(s["id"], s["trace_id"], s["service"], s["kind"], s["peer"], int(s["status"]), s["flags"])
              for s in ev.get("spans", [])]
-    return Fixture(scenario, data.get("title", scenario), start, end, requests, metrics, changes, logs, spans)
+    controllers = [Controller(c["name"], c["repository"], bool(c["self_heal"]), int(c.get("revert_seconds", 0)),
+                              tuple((w["start"], w["end"], w.get("reason", "")) for w in c.get("deny_windows", [])))
+                   for c in ev.get("controllers", [])]  # optional: feature 3 cluster state
+    recovery = [{"kind": r["kind"], "target": r["target"], "field": r["field"], "value": str(r["value"]),
+                 "requests": int(r["requests"]), "errors": int(r["errors"])} for r in ev.get("recovery", [])]
+    return Fixture(scenario, data.get("title", scenario), start, end, requests, metrics, changes, logs, spans,
+                   controllers, recovery)

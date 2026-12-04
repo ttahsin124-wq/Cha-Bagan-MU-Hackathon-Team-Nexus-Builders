@@ -1,14 +1,14 @@
 """Load every scenario-*.compact.json in a folder into the store. Safe to run twice.
 
-Usage: python -m scripts.seed [fixtures_dir] [db_path]
+Usage: python -m tools.replay [fixtures_dir] [db_path]
 Default folder: fixtures/ if the official files are there, else fixtures/synthetic (generated if missing).
 """
 import sys
 from pathlib import Path
 
-from adapters.fixtures.loader import load_fixture
-from adapters.sqlite_store import SqliteStore
-from scripts.make_fixtures import main as make_fixtures
+from app.adapters.telemetry.fixture import load_fixture
+from app.adapters.store.sqlite import SqliteStore
+from tools.make_fixtures import main as make_fixtures
 
 
 def seed(folder: str | None = None, db_path: str = "data/ops.db") -> list[str]:

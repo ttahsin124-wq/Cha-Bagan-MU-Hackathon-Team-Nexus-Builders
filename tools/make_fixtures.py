@@ -3,13 +3,15 @@
 Writes fixtures/synthetic/scenario-X.compact.json in the Appendix A.2 compact format, using the
 counts from docs/problem-statement.md Appendix A.3-A.5 (Part I reading). Metric series are derived
 from the same rows, so the request path and the metric path must agree.
-Feature 2 evidence (config changes, proxy log lines, trace spans, signal metrics) exists for A, C and P.
+Feature 2 evidence (config changes, proxy log lines, trace spans, signal metrics) exists for A, C, F, G and P.
+Feature 3 adds the GitOps controller state: F is a recent emergency change by a human, G has self-heal on,
+and the recovery outcome after a rollback (H: the prior revision is also broken, the service is fully down).
 B and D have none on purpose. P ("Blind spot", Section 21) has the failing log lines but its traces were
 sampled out, the change history was rewritten and the metric scrape has a gap: its chain must answer
 "insufficient evidence" and list every missing piece.
 shortcut: synthetic evidence; replace this folder with the official fixtures/ when the organisers' files are available.
 
-Usage: python -m scripts.make_fixtures [out_dir] [seed]
+Usage: python -m tools.make_fixtures [out_dir] [seed]
 """
 import json
 import random
@@ -28,11 +30,15 @@ SCENARIOS = {
                                 (25739, "success", False, False, 0)]),
     "C": ("Mesh is shedding", [(9000, "error", False, True, 0), (21000, "success", False, False, 0)]),
     "D": ("Retries amplified it", [(1200, "error", False, False, 2), (28800, "success", False, False, 0)]),
+    "F": ("A human just changed it", [(3900, "error", False, False, 0), (26100, "success", False, False, 0)]),
+    "G": ("Two controllers fight", [(4500, "error", False, False, 0), (25500, "success", False, False, 0)]),
+    "H": ("The remediation fails", [(4200, "error", False, False, 0), (25800, "success", False, False, 0)]),
     "P": ("Blind spot", [(2400, "error", False, False, 0), (27600, "success", False, False, 0)]),
 }
 
 # Feature 2: per scenario -> failing flag, status, upstream, [(signal metric, value)], noise flags, changes,
-# traced (False = traces sampled out).
+# traced (False = traces sampled out), self_heal (feature 3: the GitOps controller reverts live changes to infra/mesh).
+# The decision is taken at window end (02:05 BST), so "seconds before window start" + 300 s is the change's age.
 # Change tuple: (commit, author, seconds before window start, target, kind, field, old, new, message).
 EVIDENCE = {
     "A": ("UO", 503, "ledger-service", [("upstream_cx_overflow", 4260), ("upstream_rq_pending_overflow", 4380)], {"UH": 2}, [
@@ -42,13 +48,34 @@ EVIDENCE = {
          "trafficPolicy.connectionPool.tcp.maxConnections", "100", "50", "shrink fx cache pool"),
         ("9e1b7d0", "nadia.karim", 180, "ledger-service", "DestinationRule",  # most recent, wrong mechanism
          "trafficPolicy.loadBalancer.simple", "ROUND_ROBIN", "LEAST_REQUEST", "switch LB policy"),
-    ], True),
+    ], True, False),
     "C": ("RL", 429, "payments-api", [("http_local_rate_limit_rate_limited", 9000)], {}, [
         ("5d3e8a1", "sumaiya.alam", 1200, "payments-api", "EnvoyFilter",
          "local_rate_limit.token_bucket.max_tokens", "1000", "300", "tighten edge limit before sale"),
-    ], True),
-    "P": ("UO", 503, "ledger-service", [], {}, [], False),  # scrape gap, history rewritten, traces sampled out
+    ], True, False),
+    # F: the pool cut was a deliberate emergency mitigation, made by a human 22 min before the decision.
+    "F": ("UO", 503, "ledger-service", [("upstream_cx_overflow", 3900), ("upstream_rq_pending_overflow", 4010)], {}, [
+        ("e52b0f7", "farhana.akter", 1020, "ledger-service", "DestinationRule",
+         "trafficPolicy.connectionPool.tcp.maxConnections", "200", "20",
+         "EMERGENCY-0412: cap ledger upstream connections while the ledger database recovers"),
+    ], True, False),
+    # G: an old change (4 h), but the GitOps controller self-heals infra/mesh: a live rollback would be reverted.
+    "G": ("UO", 503, "ledger-service", [("upstream_cx_overflow", 4500), ("upstream_rq_pending_overflow", 4620)], {}, [
+        ("7c19ad4", "rafi.ahmed", 14100, "ledger-service", "DestinationRule",
+         "trafficPolicy.connectionPool.tcp.maxConnections", "200", "20", "tune ledger pool for cost"),
+    ], True, True),
+    # H: an old change, so the rollback is allowed; but the prior revision is also broken (see RECOVERY).
+    "H": ("UO", 503, "ledger-service", [("upstream_cx_overflow", 4200), ("upstream_rq_pending_overflow", 4310)], {}, [
+        ("b83e5d4", "rafi.ahmed", 7200, "ledger-service", "DestinationRule",
+         "trafficPolicy.connectionPool.tcp.maxConnections", "200", "20", "tune ledger pool for cost"),
+    ], True, False),
+    "P": ("UO", 503, "ledger-service", [], {}, [], False, False),  # scrape gap, history rewritten, traces sampled out
 }
+
+
+# Feature 3: the indicator in the window after the first change is rolled back -> (requests, errors).
+# H is fully down after the rollback: the prior revision is also broken, so verification must fail and escalate.
+RECOVERY = {"A": (30000, 6), "F": (30000, 9), "G": (30000, 6), "H": (30000, 30000)}
 
 
 def _at(seconds):
@@ -58,7 +85,7 @@ def _at(seconds):
 def evidence(sid):
     if sid not in EVIDENCE:
         return {}, []
-    flag, status, upstream, signals, noise, changes, traced = EVIDENCE[sid]
+    flag, status, upstream, signals, noise, changes, traced, self_heal = EVIDENCE[sid]
     svc = "payments-api"
     lines = [(flag, status)] * 30 + [(f, 503) for f, n in noise.items() for _ in range(n)]
     logs = [{"id": f"LOG-{i:03d}", "timestamp": _at(i * 9), "service": svc, "upstream": upstream,
@@ -74,7 +101,12 @@ def evidence(sid):
     chg = [{"id": f"CHG-{i:03d}", "commit": c, "author": a, "timestamp": _at(-ago), "target": t, "kind": k,
             "field": f, "old": o, "new": n, "message": m}
            for i, (c, a, ago, t, k, f, o, n, m) in enumerate(changes, start=1)]
-    return {"changes": chg, "logs": logs, "spans": spans}, [(n, {"cluster": upstream}, v) for n, v in signals]
+    controllers = [{"name": "gitops-sync", "repository": "infra/mesh", "self_heal": self_heal, "revert_seconds": 30,
+                    "deny_windows": []}]
+    recovery = [{"kind": k, "target": t, "field": f, "value": o, "requests": RECOVERY[sid][0], "errors": RECOVERY[sid][1]}
+                for (_, _, _, t, k, f, o, _, _) in changes[:1]] if sid in RECOVERY else []
+    return ({"changes": chg, "logs": logs, "spans": spans, "controllers": controllers, "recovery": recovery},
+            [(n, {"cluster": upstream}, v) for n, v in signals])
 
 
 def build(groups, seed):

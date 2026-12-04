@@ -108,3 +108,29 @@ class CausalChain:
     ruled_out: tuple[RuledOut, ...]
     explanation: str
     cause: Change | None = None  # set only when supported: object, field, previous/current value, commit
+
+
+# --- Feature 3 inputs: who else acts on the cluster, and the safety policy -------------------------
+
+@dataclass(frozen=True)
+class Controller:
+    """A GitOps controller syncing a repository to the cluster (cluster state, from the fixture)."""
+    name: str
+    repository: str  # e.g. infra/mesh
+    self_heal: bool  # True: any out-of-band change to its objects is reverted
+    revert_seconds: int
+    deny_windows: tuple[tuple[str, str, str], ...] = ()  # (start "HH:MM" BST, end "HH:MM" BST, reason)
+
+
+@dataclass(frozen=True)
+class SafetyPolicy:
+    """app/config/safety.yaml: everything the safety chain decides with, so nothing is hard-coded."""
+    emergency_pattern: str  # regex on commit messages, e.g. ^EMERGENCY-
+    recent_human_minutes: int
+    automation_principals: str  # regex on authors that are not humans, e.g. -bot$
+    autonomy_level: str  # L0 kill switch | L1 propose only | L2 run safe actions | L3 agent (F11)
+    max_auto_blast_radius: int  # objects one action may touch without approval
+    repositories: dict  # repository -> object kinds it holds, e.g. infra/mesh -> (DestinationRule, ...)
+    ladder: tuple[str, ...]  # recovery ladder, least to most invasive
+    approvers: tuple[str, ...]  # roles that may approve a held action
+    max_verify_attempts: int = 2  # failed recoveries before the incident escalates instead of retrying

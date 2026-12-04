@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from core.model import MetricSample, Request, SloPolicy
+from app.core.model import MetricSample, Request, SloPolicy
 
 # Strategy table: config names a rule, the rule explains itself.
 # (request predicate, reason, metric-label predicate)

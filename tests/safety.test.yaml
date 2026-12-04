@@ -1,0 +1,13 @@
+# Fixed copy of config/safety.yaml for the tests. Judges may edit the live file; the tests keep this one.
+# Safety chain policy (Feature 3). Judges may edit any value; the plan recomputes on the next request.
+emergency_pattern: "^EMERGENCY-"        # regex on commit messages; declared per scenario (Section 10)
+recent_human_minutes: 30                # a human change younger than this is never auto-reverted
+automation_principals: "(-bot$|^system:|^gitops-)"   # regex on authors that are automation, not humans
+autonomy_level: L2                      # L0 kill switch | L1 propose only | L2 run safe actions | L3 agent
+max_auto_blast_radius: 1                # config objects one action may change without approval
+approvers: [platform-demo, em-demo]     # roles that may release a HELD action
+max_verify_attempts: 2                  # failed recoveries before escalating to a human (never loop)
+repositories:                           # which repository (and so which GitOps controller) owns each kind
+  infra/mesh: [DestinationRule, VirtualService, EnvoyFilter]
+  infra/services: [Deployment, Service, Rollout]
+ladder: [retry, refresh, circuit-break, fall back, roll back, quarantine, escalate]   # least -> most invasive

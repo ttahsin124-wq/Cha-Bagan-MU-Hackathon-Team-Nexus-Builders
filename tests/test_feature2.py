@@ -4,11 +4,11 @@ from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 
-from adapters.fixtures.loader import load_fixture
-from api.main import create_app
-from core.attribute import attribute, unknown_evidence
-from scripts.make_fixtures import main as make_fixtures
-from scripts.seed import seed
+from app.adapters.telemetry.fixture import load_fixture
+from app.api.main import create_app
+from app.core.attribution.attribute import attribute, unknown_evidence
+from tools.make_fixtures import main as make_fixtures
+from tools.replay import seed
 from tests.test_feature1 import CONFIG
 
 

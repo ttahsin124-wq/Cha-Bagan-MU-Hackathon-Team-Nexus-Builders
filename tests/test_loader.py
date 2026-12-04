@@ -1,7 +1,7 @@
 import json
 from datetime import datetime, timezone
 
-from adapters.fixtures.loader import load_fixture
+from app.adapters.telemetry.fixture import load_fixture
 
 
 def test_compact_fixture_becomes_utc_requests(tmp_path):

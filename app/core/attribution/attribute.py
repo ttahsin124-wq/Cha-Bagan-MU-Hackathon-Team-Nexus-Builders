@@ -7,8 +7,8 @@ Names match exactly (never fx-rates-service for fx-rates-cache). Changes are ran
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from core.model import CausalChain, Change, Link, LogLine, MetricSample, RuledOut, Span
-from core.observe import Evaluation
+from app.core.model import CausalChain, Change, Link, LogLine, MetricSample, RuledOut, Span
+from app.core.slo.compute import Evaluation
 
 # response flag -> (failure mode, signal metrics: distinguishing first, then leading indicators,
 #                   config field names that can produce it)
