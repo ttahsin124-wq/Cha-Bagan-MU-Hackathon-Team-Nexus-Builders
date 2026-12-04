@@ -107,3 +107,4 @@ class CausalChain:
     flag_counts: dict  # every 503/429 log line classified by response flag
     ruled_out: tuple[RuledOut, ...]
     explanation: str
+    cause: Change | None = None  # set only when supported: object, field, previous/current value, commit

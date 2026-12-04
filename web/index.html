@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CHA-BAGAN OPS AI — Is it burning?</title>
+<title>CHA-BAGAN OPS AI — Is it burning? What broke?</title>
 <style>
   :root { --bg:#f6f5f1; --card:#fff; --ink:#1d1f1c; --mute:#5d625b; --line:#dedcd3;
           --burn:#b3261e; --ok:#1f6f43; --warn:#8a5a00; --accent:#2f5d50; }
@@ -46,6 +46,12 @@
   .override { background:#fbf3e2; border-radius:6px; padding:10px 12px; margin:8px 0 0; }
   .link { background:none; border:0; color:var(--accent); text-decoration:underline; font:inherit; cursor:pointer; padding:0; margin-left:6px; }
   .link:focus-visible { outline:3px solid #f0b429; outline-offset:2px; }
+  .SUPPORTED { background:var(--accent); } .CORRELATED { background:var(--warn); } .INSUFFICIENT { background:var(--burn); }
+  .cause { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:12px 0; }
+  .cause dt { color:var(--mute); font-size:13px; } .cause dd { margin:0; }
+  details { display:inline-block; margin:0 6px 4px 0; vertical-align:top; }
+  details summary { cursor:pointer; white-space:nowrap; } details summary:focus-visible { outline:3px solid #f0b429; outline-offset:2px; }
+  details pre { white-space:pre-wrap; font-size:12px; background:#f0eee7; padding:8px; border-radius:6px; margin:4px 0 0; max-width:520px; }
 </style>
 </head>
 <body>
@@ -86,7 +92,51 @@ function verdict(d) {
   return { status: shortOnly ? "WATCH" : "NOT-PAGING", text, why };
 }
 
-function render(d) {
+// Each evidence id opens the exact record behind the claim. Commit messages are untrusted text: shown escaped, never followed.
+const open = (id, recs) => `<details><summary><code>${esc(id)}</code></summary><pre>${esc(JSON.stringify(recs[id] ?? "not found", null, 2))}</pre></details>`;
+
+function chainCard(c) {
+  if (c.no_incident) {  // R2: attribute only when an indicator crosses its threshold
+    const info = c.confidence === "supported" ? `<p class="note">For information only, the mesh shows ${esc(c.failure_mode)} on
+      <code>${esc(c.upstream)}</code>, from commit <code>${esc(c.cause.commit)}</code>
+      (<code>${esc(c.cause.field)}</code> ${esc(c.cause.old)} → ${esc(c.cause.new)}). Users are not affected, so nothing is attributed or acted on.</p>` : "";
+    return `<section aria-live="polite"><h2>What broke?</h2>
+      <p class="answer"><span class="status NOT-PAGING">NO INCIDENT</span>Nothing to attribute: ${esc(c.no_incident)}.</p>${info}</section>`;
+  }
+  const k = c.confidence.toUpperCase(), ca = c.cause;
+  const head = { SUPPORTED: "Cause found", CORRELATED: "Correlated only: a human must choose", INSUFFICIENT: "Declined to attribute" }[k];
+  const links = c.links.map(l => `<tr><td><code>${esc(l.step)}</code></td><td>${esc(l.claim)}</td>
+      <td>${l.evidence.map(i => open(i, c.evidence)).join("")}</td></tr>`).join("")
+    || `<tr><td colspan="3" class="sub">No link could be proven.</td></tr>`;
+  const ruled = c.ruled_out.map(r => `<tr><td>${open(r.id, c.evidence)}</td><td>${esc(r.reason)}</td></tr>`).join("")
+    || `<tr><td colspan="2" class="sub">Nothing ruled out yet.</td></tr>`;
+  const flags = Object.entries(c.flag_counts).map(([f, n]) => `<code>${esc(f)}</code> ${n}`).join(" · ");
+  return `<section aria-live="polite">
+    <h2>What broke? · causal chain${c.upstream ? " · upstream " + esc(c.upstream) : ""}</h2>
+    <p class="answer"><span class="status ${k}">${k}</span>${esc(head)}${c.failure_mode ? (ca ? ": " : ". The logs show ") + esc(c.failure_mode) : ""}.</p>
+    ${ca ? `<dl class="cause"><dt>Object</dt><dd><code>${esc(ca.kind)}/${esc(ca.target)}</code></dd>
+      <dt>Field</dt><dd><code>${esc(ca.field)}</code></dd><dt>Value</dt><dd><b>${esc(ca.old)} → ${esc(ca.new)}</b></dd>
+      <dt>Change</dt><dd>commit <code>${esc(ca.commit)}</code> by ${esc(ca.author)} at ${bst(ca.timestamp)}</dd></dl>`
+      : c.missing ? `<div class="override">Insufficient evidence. Missing:<ul>${c.missing.split("; ").map(m => `<li>${esc(m)}</li>`).join("")}</ul>Sent to human review.</div>`
+      : `<p class="override">${esc(c.explanation)} Sent to human review.</p>`}
+    <table><thead><tr><th>Step</th><th>What the evidence shows</th><th>Evidence (click to open)</th></tr></thead><tbody>${links}</tbody></table>
+    <h2 style="margin-top:16px">Ruled out</h2>
+    <table><tbody>${ruled}</tbody></table>
+    ${flags ? `<p class="note">Every failing log line by Envoy flag: ${flags}</p>` : ""}
+    <div class="row" style="margin-top:12px"><button class="primary" id="attribute">${ca ? "Record attribution" : "Record decline and request review"}</button>
+      <span class="sub">as sre-demo · writes <code>${ca ? "cause_attributed" : "cause_declined"}</code></span></div>
+  </section>`;
+}
+
+function noteText(e) {
+  const t = e.note;
+  if (e.event_type === "indicator_computed") return `SLI ${pct(t.sli)} · burn ${x(t.burn_rate)} · objective ${pct(t.objective)} · ${t.pages ? "paged" : "no page"}`;
+  if (e.event_type === "cause_attributed") return `${t.object_kind}/${t.object_name} ${t.field}: ${t.previous_value} → ${t.current_value} · commit ${t.change_event} · ${t.evidence.length} evidence`;
+  if (e.event_type === "cause_declined") return t.reason;
+  return JSON.stringify(t);
+}
+
+function render(d, chain) {
   const ev = d.request_path, m = d.metric_path, v = verdict(d);
   const dash = m ? m.error_rate_unfiltered : ev.error_rate_unfiltered;
   const exRows = ev.exclusions.length ? ev.exclusions.map(e => `<tr><td><code>${esc(e.rule)}</code><br><span class="sub">${esc(e.reason)}</span></td>
@@ -136,6 +186,7 @@ function render(d) {
                     : `<span class="status BURNING">DISAGREE</span>Requests give ${pct(ev.error_rate)}, metrics give ${pct(m.error_rate)}.`}</p>
     ${m ? `<p class="note">Metric evidence: ${m.evidence.map(e => `<code>${esc(e)}</code>`).join(" ")}</p>` : ""}
   </section>
+  ${chainCard(chain)}
   <section>
     <h2>History</h2>
     <div class="row"><button class="primary" id="record">Record this evaluation</button><span class="sub">as sre-demo · writes an <code>indicator_computed</code> event</span></div>
@@ -145,6 +196,11 @@ function render(d) {
     const body = { actor: "sre-demo" };
     if (chosen[current]) body.exclusions = chosen[current];
     await fetch(`/scenarios/${current}/evaluations`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    refresh();
+  };
+  const attr = document.getElementById("attribute");  // absent when there is no incident
+  if (attr) attr.onclick = async () => {
+    await fetch(`/scenarios/${current}/attributions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ actor: "sre-demo" }) });
     refresh();
   };
   document.querySelectorAll("input[data-rule]").forEach(box => box.onchange = () => {
@@ -159,23 +215,25 @@ async function loadHistory() {
   const rows = await (await fetch(`/history/scenario-${current}`)).json();
   const el = document.getElementById("history");
   if (el) el.innerHTML = rows.length ? rows.slice().reverse().map(e => `<tr><td>${bst(e.timestamp)}</td><td><code>${esc(e.event_type)}</code></td>
-    <td>${esc(e.actor)}</td><td>SLI ${pct(e.note.sli)} · burn ${x(e.note.burn_rate)} · objective ${pct(e.note.objective)} · ${e.note.pages ? "paged" : "no page"}</td></tr>`).join("")
-    : `<tr><td colspan="4" class="sub">No recorded evaluations yet.</td></tr>`;
+    <td>${esc(e.actor)}</td><td>${esc(noteText(e))}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="sub">Nothing recorded yet.</td></tr>`;
 }
 
 async function refresh(focusRule) {
   try {
     const q = chosen[current] ? `?exclusions=${encodeURIComponent(chosen[current].join(","))}` : "";
-    const r = await fetch(`/scenarios/${current}/slo${q}`);
+    const [r, rc] = await Promise.all([fetch(`/scenarios/${current}/slo${q}`), fetch(`/scenarios/${current}/causal-chain`)]);
     if (!r.ok) throw new Error((await r.json()).message);
-    const text = await r.text();
-    if (text !== last) {  // redraw only on change, so keyboard focus is not lost every 2 s
-      last = text;
-      render(JSON.parse(text));
+    if (!rc.ok) throw new Error((await rc.json()).message);
+    const [text, ctext] = [await r.text(), await rc.text()];
+    if (text + ctext !== last) {  // redraw only on change, so keyboard focus and open evidence are kept every 2 s
+      last = text + ctext;
+      render(JSON.parse(text), JSON.parse(ctext));
       if (focusRule) document.querySelector(`input[data-rule="${focusRule}"]`)?.focus();
     }
     await loadHistory();
   } catch (e) {
+    last = "";  // the error replaced the page, so the next good answer must redraw it
     document.getElementById("main").innerHTML = `<section><p class="err">Could not load: ${esc(e.message)}</p></section>`;
   }
 }

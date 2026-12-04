@@ -70,7 +70,7 @@ The signature features alone do not satisfy the statement; together, all 13 cove
 | # | Feature | In one line | Status |
 |---|---|---|---|
 | 1 | Real user impact vs dashboard noise | The true customer error rate, with every exclusion shown and toggleable | ✅ implemented |
-| 2 | Exact causal chain proof | Change → field → signal → failure, every link proven, or "insufficient evidence" | ⏳ planned |
+| 2 | Exact causal chain proof | Change → field → signal → failure, every link proven, or "insufficient evidence" | ✅ implemented |
 | 3 | Safety guard chain and refusal card | A fixed safety checklist before any action; a refusal is shown as a first-class decision | ⏳ planned |
 | 4 | Cost of waiting vs cost of acting | Budget lost per minute of waiting, against the risk of acting now | ⏳ planned |
 | 5 | GitOps conflict prediction and safe revert | Predicts that GitOps would undo a direct fix; fixes through a revert pull request instead | ⏳ planned |
@@ -204,8 +204,8 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 |---|---|
 | **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ for feature 1 · ⏳ features 2–13 |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
-| **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D (26 tests) · ⏳ E–R |
+| **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D, P |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D and P (58 tests) · ⏳ E–O, Q, R |
 | **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
 | **No hard-coding.** No scenario ID, record ID or result number appears in `core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
 | **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m scripts.make_fixtures <dir> <seed>`, tested |
@@ -397,7 +397,8 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `GET` | `/scenarios/{id}/slo?exclusions=rate_limited,retry_attempt` | Same, with the viewer's rule choice (comma-separated; empty = no rules). View only: the config file is never changed |
 | `POST` | `/scenarios/{id}/evaluations` | Body `{"actor": "sre-demo", "exclusions": [...]}` (`exclusions` optional; omit to use the config). Records an `indicator_computed` event. Returns `201 {event, evaluation}` |
 | `GET` | `/history/{entity_id}` | Append-only decision history, e.g. `scenario-B` |
-| `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2: `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence` |
+| `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2: `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, cause, no_incident, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence`. `cause` names object, field, old/new value and commit when supported. A 503 with no Envoy flag is a *genuine upstream error* and is never blamed on a mesh field. When nothing is missing for one link it checks the rest, so `missing` lists every gap (scenario P, blind spot). `no_incident` is set when no window crossed its threshold (B: the canary; C: the rate limiter): nothing is attributed. Read-only |
+| `POST` | `/scenarios/{id}/attributions` | F2: body `{actor}`. Writes `cause_attributed` (with object, field, previous/current value, change event, evidence ids, ruled-out ids) or `cause_declined` (with the reason and `review_requested: true`) to history. `409 NOT_BURNING` when `no_incident` is set |
 
 `GET /scenarios/B/slo` (abridged):
 

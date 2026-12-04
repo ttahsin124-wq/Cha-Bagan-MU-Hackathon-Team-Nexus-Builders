@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from adapters.config import load_policy
 from adapters.sqlite_store import SqliteStore
-from core.attribute import attribute, unknown_evidence
+from core.attribute import attribute, no_incident, unknown_evidence
 from core.observe import EXCLUSIONS, evaluate, evaluate_metrics
 from core.ports import AuditStore, EvidenceStore, ObservationStore
 
@@ -72,6 +72,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None) -> Fa
                                      for n in EXCLUSIONS],
             "configured_exclusions": list(configured),
             "overridden": set(policy.exclusions) != set(configured),
+            "no_incident": no_incident(ev),  # None = an indicator crossed its threshold, so attribute
         }
 
     @app.get("/", include_in_schema=False)
@@ -107,7 +108,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None) -> Fa
     @app.get("/scenarios/{scenario}/causal-chain")
     def causal_chain(scenario: str, service: str = "payments-api"):
         """change -> field -> flag -> signal -> span, each link citing evidence, or "insufficient evidence"."""
-        compute(scenario, service)  # same 404s as /slo for an unknown scenario or service; never guessed
+        slo = compute(scenario, service)  # same 404s as /slo for an unknown scenario or service; never guessed
         logs, spans, changes = evidence.logs(scenario), evidence.spans(scenario), evidence.changes(scenario)
         metrics = observations.metrics(scenario)
         chain = attribute(service, logs, metrics, spans, changes)
@@ -115,7 +116,28 @@ def create_app(db_path: str | None = None, config_path: str | None = None) -> Fa
                    (("log", logs), ("span", spans), ("change", changes), ("metric", metrics)) for x in items}
         assert not unknown_evidence(chain, set(records)), "chain cites evidence that does not exist"
         cited = {i for link in chain.links for i in link.evidence} | {r.id for r in chain.ruled_out}
-        return {"scenario": scenario, **asdict(chain), "evidence": {i: records[i] for i in sorted(cited)}}
+        # When nothing crossed a threshold the chain is still returned, for information only (e.g. C: the shed limit).
+        return {"scenario": scenario, "no_incident": slo["no_incident"], **asdict(chain),
+                "evidence": {i: records[i] for i in sorted(cited)}}
+
+    @app.post("/scenarios/{scenario}/attributions", status_code=201)
+    def record_attribution(scenario: str, body: EvaluationRequest, service: str = "payments-api"):
+        """Writes cause_attributed (supported) or cause_declined (correlated / insufficient) to history."""
+        chain = causal_chain(scenario, service)
+        if chain["no_incident"]:
+            raise ApiError(409, "NOT_BURNING", f"nothing to attribute: {chain['no_incident']}",
+                           "R2 attributes a cause only when an indicator crosses its threshold")
+        cause = chain["cause"]
+        note = {"service": service, "confidence": chain["confidence"], "failure_mode": chain["failure_mode"],
+                "evidence": sorted({i for link in chain["links"] for i in link["evidence"]}),
+                "ruled_out": [r["id"] for r in chain["ruled_out"]]}
+        if cause:
+            note |= {"object_kind": cause["kind"], "object_name": cause["target"], "field": cause["field"],
+                     "previous_value": cause["old"], "current_value": cause["new"], "change_event": cause["commit"]}
+        else:
+            note |= {"reason": chain["explanation"], "review_requested": True}
+        kind = "cause_attributed" if cause else "cause_declined"
+        return {"event": audit.append_event(f"scenario-{scenario}", kind, body.actor, note), "chain": chain}
 
     @app.get("/history/{entity_id}")
     def history(entity_id: str):

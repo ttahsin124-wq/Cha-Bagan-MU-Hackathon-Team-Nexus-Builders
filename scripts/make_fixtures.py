@@ -3,8 +3,10 @@
 Writes fixtures/synthetic/scenario-X.compact.json in the Appendix A.2 compact format, using the
 counts from docs/problem-statement.md Appendix A.3-A.5 (Part I reading). Metric series are derived
 from the same rows, so the request path and the metric path must agree.
-Feature 2 evidence (config changes, proxy log lines, trace spans, signal metrics) exists for A and C only.
-B and D have none on purpose: their causal chain must answer "insufficient evidence".
+Feature 2 evidence (config changes, proxy log lines, trace spans, signal metrics) exists for A, C and P.
+B and D have none on purpose. P ("Blind spot", Section 21) has the failing log lines but its traces were
+sampled out, the change history was rewritten and the metric scrape has a gap: its chain must answer
+"insufficient evidence" and list every missing piece.
 shortcut: synthetic evidence; replace this folder with the official fixtures/ when the organisers' files are available.
 
 Usage: python -m scripts.make_fixtures [out_dir] [seed]
@@ -26,23 +28,26 @@ SCENARIOS = {
                                 (25739, "success", False, False, 0)]),
     "C": ("Mesh is shedding", [(9000, "error", False, True, 0), (21000, "success", False, False, 0)]),
     "D": ("Retries amplified it", [(1200, "error", False, False, 2), (28800, "success", False, False, 0)]),
+    "P": ("Blind spot", [(2400, "error", False, False, 0), (27600, "success", False, False, 0)]),
 }
 
-# Feature 2: per scenario -> failing flag, status, upstream, (signal metric, value), noise flags, changes.
+# Feature 2: per scenario -> failing flag, status, upstream, [(signal metric, value)], noise flags, changes,
+# traced (False = traces sampled out).
 # Change tuple: (commit, author, seconds before window start, target, kind, field, old, new, message).
 EVIDENCE = {
-    "A": ("UO", 503, "ledger-service", ("upstream_rq_pending_overflow", 4260), {"UH": 2}, [
+    "A": ("UO", 503, "ledger-service", [("upstream_cx_overflow", 4260), ("upstream_rq_pending_overflow", 4380)], {"UH": 2}, [
         ("a41f9c2", "rafi.ahmed", 900, "ledger-service", "DestinationRule",
          "trafficPolicy.connectionPool.tcp.maxConnections", "200", "20", "tune ledger pool for cost"),
         ("c77d2e1", "tania.roy", 300, "fx-rates-cache", "DestinationRule",  # right mechanism, wrong name
          "trafficPolicy.connectionPool.tcp.maxConnections", "100", "50", "shrink fx cache pool"),
         ("9e1b7d0", "nadia.karim", 180, "ledger-service", "DestinationRule",  # most recent, wrong mechanism
          "trafficPolicy.loadBalancer.simple", "ROUND_ROBIN", "LEAST_REQUEST", "switch LB policy"),
-    ]),
-    "C": ("RL", 429, "payments-api", ("http_local_rate_limit_rate_limited", 9000), {}, [
+    ], True),
+    "C": ("RL", 429, "payments-api", [("http_local_rate_limit_rate_limited", 9000)], {}, [
         ("5d3e8a1", "sumaiya.alam", 1200, "payments-api", "EnvoyFilter",
          "local_rate_limit.token_bucket.max_tokens", "1000", "300", "tighten edge limit before sale"),
-    ]),
+    ], True),
+    "P": ("UO", 503, "ledger-service", [], {}, [], False),  # scrape gap, history rewritten, traces sampled out
 }
 
 
@@ -53,15 +58,15 @@ def _at(seconds):
 def evidence(sid):
     if sid not in EVIDENCE:
         return {}, []
-    flag, status, upstream, signal, noise, changes = EVIDENCE[sid]
+    flag, status, upstream, signals, noise, changes, traced = EVIDENCE[sid]
     svc = "payments-api"
     lines = [(flag, status)] * 30 + [(f, 503) for f, n in noise.items() for _ in range(n)]
     logs = [{"id": f"LOG-{i:03d}", "timestamp": _at(i * 9), "service": svc, "upstream": upstream,
              "status": st, "flags": f} for i, (f, st) in enumerate(lines, start=1)]
     kind = "SERVER" if flag == "RL" else "CLIENT"  # RL sheds inbound at the edge; UO fails on the outbound call
     spans = [{"id": f"SPN-{i:03d}", "trace_id": f"trace-{i:03d}", "service": svc, "kind": kind, "peer": upstream,
-              "status": status, "flags": flag} for i in range(1, 4)]
-    if upstream != svc:  # one healthy trace that did reach the upstream
+              "status": status, "flags": flag} for i in range(1, 4)] if traced else []
+    if traced and upstream != svc:  # one healthy trace that did reach the upstream
         spans += [{"id": "SPN-004", "trace_id": "trace-ok", "service": svc, "kind": "CLIENT", "peer": upstream,
                    "status": 200, "flags": "-"},
                   {"id": "SPN-005", "trace_id": "trace-ok", "service": upstream, "kind": "SERVER", "peer": svc,
@@ -69,7 +74,7 @@ def evidence(sid):
     chg = [{"id": f"CHG-{i:03d}", "commit": c, "author": a, "timestamp": _at(-ago), "target": t, "kind": k,
             "field": f, "old": o, "new": n, "message": m}
            for i, (c, a, ago, t, k, f, o, n, m) in enumerate(changes, start=1)]
-    return {"changes": chg, "logs": logs, "spans": spans}, [(signal[0], {"cluster": upstream}, signal[1])]
+    return {"changes": chg, "logs": logs, "spans": spans}, [(n, {"cluster": upstream}, v) for n, v in signals]
 
 
 def build(groups, seed):
