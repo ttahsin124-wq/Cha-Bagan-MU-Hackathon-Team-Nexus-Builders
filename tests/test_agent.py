@@ -1,6 +1,9 @@
 """Feature 11: the bounded agent (R15, R16). Allowlisted typed tools, dry-run writes, budgets, loop detection, kill
 switch, autonomy levels and a recorded trajectory. No network: the model planner runs against httpx.MockTransport."""
 import json
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -8,8 +11,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.adapters.reasoning.fault import FaultReasoner
+from app.adapters.remediation.sim_cluster import SimCluster
+from app.adapters.store.sqlite import SqliteStore
 from app.adapters.reasoning.llm import NimReasoner
 from app.api.main import create_app
+from app.worker.runner import drain
 from app.core.agent.loop import Budget, RulesPlanner, check_call, run_agent
 from tools.make_fixtures import main as make_fixtures
 from tools.replay import seed
@@ -32,8 +38,29 @@ def env(tmp_path, fixtures_dir):
     def make(reasoner=None, autorun="off"):
         safety.write_text((HERE / "safety.test.yaml").read_text(encoding="utf-8") + f"agent_autorun: {autorun}\n",
                           encoding="utf-8")
-        return TestClient(create_app(str(db), str(slo), str(safety), reasoner=reasoner))
+        c = TestClient(create_app(str(db), str(slo), str(safety), reasoner=reasoner, worker_wait=0.5))
+        c.db = str(db)
+        return c
     return make
+
+
+@contextmanager
+def worker(db):
+    """The outbox worker in its own thread, as it runs in its own process in production."""
+    stop = threading.Event()
+
+    def loop():
+        store = SqliteStore(db)
+        while not stop.is_set():
+            drain(store, SimCluster(store))
+            time.sleep(0.05)
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        t.join()
 
 
 def run(c, sid="A", planner="rules", actor="sre-demo"):
@@ -160,16 +187,24 @@ def l3(c):
     assert c.post("/autonomy", json={"actor": "platform-demo", "level": "L3", "reason": "let it act"}).status_code == 201
 
 
-def test_l3_agent_acts_only_through_the_guarded_commands(env):
-    """H: an old change, the rollback is ALLOWED, so at L3 the agent records the cause and the plan and submits it."""
+def test_l3_agent_acts_verifies_and_escalates_on_the_second_failure(env):
+    """H: the rollback is ALLOWED, so at L3 the agent records the cause and the plan, submits the fix, waits for the
+    worker and measures it. H's prior revision is also broken: back to PLANNING, and the second failure escalates."""
     c = env()
     l3(c)
-    r = run(c, "H")
-    assert [s["guardrail"] for s in r["steps"] if s["tool"] in ("record_attribution", "record_plan", "submit_action")]         == ["acting (L3)"] * 3
-    assert c.get("/scenarios/H/incident").json()["state"] == "EXECUTING"
-    assert history(c, "H")[:3] == ["cause_attributed:agent", "plan_proposed:agent", "action_submitted:agent"]
-    run(c, "H")  # a second run finds nothing to do: it never executes twice
-    assert history(c, "H").count("action_submitted:agent") == 1
+    with worker(c.db):
+        r = run(c, "H")
+        assert [s["guardrail"] for s in r["steps"] if s["tool"] in
+                ("record_attribution", "record_plan", "submit_action", "verify_recovery")] == ["acting (L3)"] * 4
+        verify = next(s["result"] for s in r["steps"] if s["tool"] == "verify_recovery")
+        assert verify["cause_removed"] and not verify["symptom_resolved"] and verify["state"] == "PLANNING"
+        assert history(c, "H")[:5] == ["cause_attributed:agent", "plan_proposed:agent", "action_submitted:agent",
+                                       "action_executed:worker", "recovery_failed:agent"]
+        r = run(c, "H")  # one more try, never a loop
+    assert r["outcome"] == "finished" and "escalated" in r["summary"]
+    assert c.get("/scenarios/H/incident").json()["state"] == "ESCALATED"
+    assert history(c, "H").count("action_submitted:agent") == 2  # a new key per attempt, each executed once
+    assert run(c, "H")["summary"].startswith("The incident is ESCALATED")  # a human owns it now
 
 
 def test_l3_agent_respects_a_refusal(env):
@@ -192,11 +227,29 @@ def test_agent_starts_on_a_new_incident_waits_for_a_human_and_resumes_after_appr
     assert c.get("/scenarios/NEW1/incident").json()["state"] == "AWAITING_APPROVAL"
     held = next(d for d in c.get("/scenarios/NEW1/plan").json()["decisions"] if d["verdict"] == "HELD")["action"]["id"]
     assert c.post("/scenarios/NEW1/approvals", json={"actor": "agent", "action_id": held}).status_code == 403
-    assert c.post("/scenarios/NEW1/approvals", json={"actor": "platform-demo", "action_id": held}).status_code == 201
+    with worker(c.db):
+        assert c.post("/scenarios/NEW1/approvals", json={"actor": "platform-demo", "action_id": held}).status_code == 201
     runs = c.get("/scenarios/NEW1/agent-runs").json()
     assert runs[-1]["note"]["trigger"] == "approval granted by platform-demo"
-    assert c.get("/scenarios/NEW1/incident").json()["state"] == "EXECUTING"
-    assert history(c, "NEW1")[-2] == "action_submitted:agent"
+    assert runs[-1]["note"]["summary"].startswith("Recovery verified")
+    assert c.get("/scenarios/NEW1/incident").json()["state"] == "VERIFYING"  # a human closes it
+    assert history(c, "NEW1")[-4:] == ["action_submitted:agent", "action_executed:worker", "recovery_verified:agent",
+                                       "agent_run:agent"]
+
+
+def test_a_gitops_refusal_is_fixed_in_git_and_the_agent_verifies_it(env):
+    """G: the live rollback is REFUSED (self-heal). A human merges the revert PR; the agent wakes and measures it."""
+    c = env(autorun="rules")
+    l3(c)
+    run(c, "G")
+    fix = next(d for d in c.get("/scenarios/G/plan").json()["decisions"] if d["verdict"] == "REFUSED")["action"]["id"]
+    body = {"actor": "sre-demo", "action_id": fix, "pull_request": "infra/mesh#42"}
+    assert c.post("/scenarios/G/fixed-in-git", json=body | {"actor": "agent"}).status_code == 403
+    assert c.post("/scenarios/F/fixed-in-git", json=body).json()["error"] == "NOT_A_GIT_FIX"  # HELD: approval, not Git
+    assert c.post("/scenarios/G/fixed-in-git", json=body).status_code == 201
+    last = c.get("/scenarios/G/agent-runs").json()[-1]["note"]
+    assert last["trigger"] == "fixed in Git by sre-demo" and last["summary"].startswith("Recovery verified")
+    assert history(c, "G")[-4:-1] == ["action_submitted:sre-demo", "action_executed:gitops-sync", "recovery_verified:agent"]
 
 
 def test_act_tools_need_l3_and_are_not_offered_below_it():

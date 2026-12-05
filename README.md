@@ -168,9 +168,9 @@ Built: `app/core/blast/radius.py`, `GET /scenarios/{id}/blast-radius`, and a sev
 - **Circuit breaker:** after 3 LLM failures, the rules adapter takes over and the UI shows "degraded: rules only".
 - **Starts by itself:** with `agent_autorun: rules|model` in `app/config/safety.yaml`, the agent runs on every new incident and again after a human approval. Nobody presses a button.
 - **Acts at L3, through the same guarded commands a human uses:** `record_attribution`, `record_plan`, `submit_action` (actor `agent`). The same validation, idempotency key and safety chain decide. Below L3 these tools are not offered and are blocked if called.
-  - ALLOWED fix (H): the agent records the cause and the plan, then submits the rollback. The worker applies it once.
+  - ALLOWED fix: the agent records the cause and the plan, submits the rollback, waits for the worker, then measures it (`verify_recovery`: cause removed and users recovered). A failed recovery goes back to PLANNING; the next run tries once more with a new key, and a second failure escalates (H). It never loops.
   - HELD fix (A, F): the agent requests approval and stops. After a human approves, it wakes up and submits.
-  - REFUSED fix (G): the agent does not act around the refusal; it proposes a revert PR.
+  - REFUSED fix (G): the agent does not act around the refusal; it proposes a revert PR. A human merges it and reports it (`POST /scenarios/{id}/fixed-in-git`, only for a GitOps self-heal refusal, never for a HELD fix); the agent wakes and verifies the Git fix.
   - The agent can never approve: `POST /approvals` with actor `agent` is 403, whatever the config says.
 
 *Scenario R.*
@@ -220,7 +220,7 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 | **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ features 1, 2, 3, 8, 9, 10 |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
 | **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D, P |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, E, Q (injection flag) and R (faulty model) (163 tests) · ⏳ I–O |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, E, Q (injection flag) and R (faulty model) (164 tests) · ⏳ I–O |
 | **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
 | **No hard-coding.** No scenario ID, record ID or result number appears in `app/core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
 | **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m tools.make_fixtures <dir> <seed>`, tested |
@@ -249,7 +249,7 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 | F1 Real user impact | ✅ implemented | `tests/test_feature1.py`, `tests/test_observe.py` |
 | F2 Causal chain | ✅ implemented: rules, plus an LLM (NVIDIA NIM) whose answer is used only after the guardrails pass and the rules agree | `tests/test_feature2.py` (A, C, P, decline path), `tests/test_reasoning.py` |
 | F11 Reasoning adapters | ✅ `llm` / `rules` / `fault` adapters, circuit breaker (3 failures → rules only), "degraded" badge | `tests/test_reasoning.py` (guardrails, breaker, scenario R) |
-| F11 Bounded agent | ✅ 11 allowlisted typed tools (reads, dry-run writes, L3 act tools through the guarded commands), auto-start on a new incident and after an approval, budgets (8 steps, 8 tool calls, 30k tokens, 90 s), loop → escalate, kill switch (L0) checked before every step, `open_revert_pr` only at L3, trajectory recorded; planner = model, rules or faulty model | `tests/test_agent.py` |
+| F11 Bounded agent | ✅ 12 allowlisted typed tools (reads, dry-run writes, L3 act tools through the guarded commands), auto-start on a new incident and after an approval, budgets (8 steps, 8 tool calls, 30k tokens, 90 s), loop → escalate, kill switch (L0) checked before every step, `open_revert_pr` only at L3, trajectory recorded; planner = model, rules or faulty model | `tests/test_agent.py` |
 | Incident runner | ✅ `/run`: send an incident (one-click presets, form or JSON) and watch the 7 stages decide one by one, with every API call shown | checked in a browser |
 | F7 Untrusted input | ✅ commit messages wrapped as `<untrusted>`, instruction-like text flagged and never followed (scenario Q) | `tests/test_reasoning.py` |
 | User input | ✅ a new incident from the console form or an uploaded fixture file runs the whole chain; an AI sandbox tests the model on evidence you write | `tests/test_new_incident.py`, `tests/test_reasoning.py` |
@@ -259,7 +259,7 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 | F8 Blast radius + severity | ✅ SEV-1/2/3/UNATTRIBUTED with the reason, radius by name, retry amplification | `tests/test_blast.py` (A, B, C, D, E, G, P) |
 | F4–F6, F12, F13 | ⏳ planned | |
 
-**163 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
+**164 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ### Feature 1 in detail
 
@@ -503,6 +503,7 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `POST` | `/autonomy` | `{actor, level: L0-L3, reason}`. Anyone may lower it (L0 = kill switch); only an approver may raise it (`403 NOT_APPROVER`). Not an agent tool |
 | `POST` | `/scenarios/{id}/agent-runs` | Run the bounded agent once: `{actor, planner: model or rules}`. Records the whole trajectory as one `agent_run` event. Below L3 it changes no incident state; at L3 it acts only through the guarded commands, never approves |
 | `GET` | `/scenarios/{id}/agent-runs` | Every recorded agent run with its steps |
+| `POST` | `/scenarios/{id}/fixed-in-git` | A human reports that a fix REFUSED live by the self-heal guard landed through Git: `{actor, action_id, pull_request, reason}`. Records `action_submitted` + `action_executed` (via git), then verification measures it. 409 `NOT_A_GIT_FIX` for an ALLOWED or HELD fix; 403 for the agent |
 | `GET` | `/run` | The incident runner page |
 | `GET` | `/reasoning` | Which reasoning adapter runs and its circuit breaker: `{adapter, model, breaker_open, consecutive_failures, degraded}`. Never contains the key |
 | `GET` | `/scenarios/{id}/reasoning-input` | Exactly the evidence the model is shown for this scenario |

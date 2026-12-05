@@ -31,6 +31,7 @@ TOOLS = {
     "record_attribution": (ACT, {}, "L3: record the guarded attribution (or the decline, sent to review)"),
     "record_plan": (ACT, {}, "L3: record the plan; HELD actions become approval requests to a human"),
     "submit_action": (ACT, {"action_id": (str, True)}, "L3: submit one planned action through the safety chain"),
+    "verify_recovery": (ACT, {}, "L3: after the worker applied the fix, measure cause removed and users recovered"),
 }
 LEVELS = ("L0", "L1", "L2", "L3")
 
@@ -204,6 +205,12 @@ class RulesPlanner:
         def finish(text):
             return {"finish": text}, {"tokens": 0}
 
+        if state in ("EXECUTING", "VERIFYING"):  # the fix is in: measure it, never assume it
+            if (done["get_incident"] or {}).get("verified"):
+                return finish("Recovery is already verified. A human closes the incident.")
+            if "verify_recovery" not in done:
+                return {"tool": "verify_recovery", "args": {}}, {"tokens": 0}
+            return finish(RulesPlanner._verdict(done["verify_recovery"]))
         if state in ("DETECTED", "ATTRIBUTING"):
             for tool in ("list_changes", "propose_attribution"):
                 if tool not in done:
@@ -228,8 +235,11 @@ class RulesPlanner:
             return {"tool": "submit_action", "args": {"action_id": allowed["action_id"]}}, {"tokens": 0}
         if "submit_action" in done:
             r = done["submit_action"] or {}
-            return finish(f"Submitted {allowed['level'] if allowed else 'the fix'}: "
-                          + (r.get("message") or f"status {r.get('status')}; the worker applies it once, then verify."))
+            if r.get("refused"):
+                return finish(f"The submit was refused: {r.get('message')}. The agent does not retry around it.")
+            if "verify_recovery" not in done:
+                return {"tool": "verify_recovery", "args": {}}, {"tokens": 0}
+            return finish(RulesPlanner._verdict(done["verify_recovery"]))
         held = next((a for a in fixes if a["verdict"] == "HELD"), None)
         if held:
             return finish(f"{held['level']} is HELD ({held['reason']}). Approval requested; the agent waits for a "
@@ -239,3 +249,16 @@ class RulesPlanner:
             return {"tool": "open_revert_pr", "args": {"change_id": refused["change_id"]}}, {"tokens": 0}
         return finish("The live fix is REFUSED by the safety chain" + (f" ({refused['reason']})" if refused else "")
                       + "; the agent does not act around it. A revert pull request is proposed for a human.")
+
+    @staticmethod
+    def _verdict(r) -> str:
+        r = r or {}
+        if r.get("refused"):
+            return f"Could not verify yet: {r.get('message')}. Run the agent again once the worker has applied the fix."
+        if r.get("symptom_resolved"):
+            return (f"Recovery verified: cause removed and users recovered (SLI {r.get('sli_after', 0):.2%}). "
+                    "A human closes the incident.")
+        if r.get("state") == "ESCALATED":
+            return "Recovery failed again: escalated to a human with the evidence bundle. The agent stops here."
+        return (f"Recovery failed ({r.get('reason')}). The incident is back in PLANNING; run the agent again to try "
+                "once more. A second failure escalates to a human, it never loops.")

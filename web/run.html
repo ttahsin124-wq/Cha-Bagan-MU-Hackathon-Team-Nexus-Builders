@@ -284,7 +284,7 @@ async function start(src) {
   const level = (await (await fetch("/autonomy")).json()).level;
   if (src.created && level === "L3") {  // the agent acts on its own: the page watches instead of driving the stages
     S.ended = true; S.agentMode = true;
-    banner("", `Incident ${S.sid}: the agent is handling it (autonomy L3)`, "It records the cause and the plan, and submits an ALLOWED fix. A HELD fix waits for your approval below.");
+    banner("", `Incident ${S.sid}: the agent is handling it (autonomy L3)`, "It records the cause and the plan, submits an ALLOWED fix and verifies it; a HELD fix waits for your approval below. The 7 stages are not driven by this page at L3: press \"Back to L2\" to step through them yourself.");
     $("agent-panel").scrollIntoView({ behavior: "smooth" });
     return watchAgent(0);
   }
@@ -387,6 +387,21 @@ const RUN = {
     S.action = fix.action;
     if (fix.verdict === "REFUSED") {
       const g = fix.guards.find(g => g.status === "refuse");
+      if (g.guard === "self-heal owner") {  // the fix belongs in Git: a human merges the revert PR, then we verify it
+        set("decide", "human", `<p class="headline"><span class="pill p-stop">REFUSED</span> live, by the <b>${esc(g.guard)}</b> guard. Fix it in Git instead.</p>
+          <div class="why bad">${esc(g.reason)}</div><p class="sub">An approval cannot release a refusal. Merge the revert pull request in Git;
+          GitOps applies it. Then tell the platform, and it measures the fix like any other.</p>
+          <div class="actions"><button class="primary" id="git-fixed">Revert PR merged: fixed in Git</button></div><p class="err" id="git-err"></p>${all}${err}`);
+        banner("bad", `Refused live: ${g.guard}`, "A live change would be reverted in 30 s. The fix goes through Git; the platform waits and then verifies.");
+        handlers["git-fixed"] = async () => {
+          calls = view.decide.calls;
+          const r = await api("POST", `/scenarios/${S.sid}/fixed-in-git`, { actor: role(), action_id: fix.action.id, pull_request: "infra/mesh revert PR", reason: "revert PR merged" });
+          if (!r.ok) return ($("git-err").textContent = `${r.j.error}: ${r.j.message}`);
+          S.gitFix = true;
+          proceed("decide", `<p class="headline"><span class="pill p-done">FIXED IN GIT</span> ${esc(role())} merged the revert PR; GitOps applied it. The platform changed nothing live.</p>${all}`);
+        };
+        return false;
+      }
       set("decide", "stop", `<p class="headline"><span class="pill p-stop">REFUSED</span> by the <b>${esc(g.guard)}</b> guard.</p>
         <div class="why bad">${esc(g.reason)}</div><p class="sub">An approval cannot release a refusal. The right move is a revert pull request in Git.</p>${all}${err}`);
       banner("bad", `Refused: ${g.guard}`, "Acting here would make things worse or fight another owner, so the platform does not act."); S.ended = true; return false;
@@ -426,6 +441,11 @@ const RUN = {
 
   async execute() {
     const a = S.action;
+    if (S.gitFix) {
+      set("execute", "done", `<p class="headline"><span class="pill p-done">APPLIED BY GITOPS</span> ${esc(a.title)}</p>
+        <div class="why good">The platform did not touch the cluster: the reverted value came from Git, so self-heal keeps it instead of fighting it.</div>`);
+      return true;
+    }
     S.key = `${S.sid}-${a.id}-${Date.now()}`;
     const r = await api("POST", `/scenarios/${S.sid}/actions`, { actor: role(), action_id: a.id, idempotency_key: S.key });
     if (!r.ok) {
@@ -503,7 +523,8 @@ async function watchAgent(tries) {  // the automatic run happens after the incid
   if (S.agentMode) {
     banner(inc.state === "AWAITING_APPROVAL" ? "" : "ok", `Incident ${sid} · state ${inc.state}`,
       inc.state === "AWAITING_APPROVAL" ? "The agent asked for approval and stopped. Only a human approver can release the hold." :
-      inc.state === "EXECUTING" ? "The agent submitted the fix through the safety chain; the worker applies it once." :
+      inc.state === "RESOLVED" ? "Closed by a human after the agent verified the recovery. The whole path is in the history." :
+      inc.state === "EXECUTING" ? "The agent submitted the fix through the safety chain; the worker applies it once, then the agent verifies it." :
       esc(runs.at(-1)?.note.summary || `The agent stopped at ${inc.state}.`) + " Every step is in the trajectory below and in the history.");
     if (inc.state === "AWAITING_APPROVAL") {
       const held = ((await api("GET", `/scenarios/${sid}/plan`)).j.decisions || []).find(d => d.verdict === "HELD");
@@ -516,6 +537,29 @@ async function watchAgent(tries) {  // the automatic run happens after the incid
           watchAgent(0);  // the approval wakes the agent; it resumes by itself
         };
       }
+    }
+  }
+  if (S.agentMode && inc.state === "VERIFYING" && inc.verified) {
+    $("agent-approve").innerHTML = `<div class="why good"><span class="pill p-done">RECOVERED</span> The agent measured the fix. Closing is a human decision.
+      <div class="actions"><button class="primary" id="agent-close">Close as ${esc(role())}</button></div></div>`;
+    $("agent-close").onclick = async () => {
+      const r = await post(`/scenarios/${sid}/closure`, { actor: role(), reason: "recovery verified by the agent; closed by a human" }), j = await r.json();
+      if (!r.ok) return alert(j.message);
+      watchAgent(0);
+    };
+  }
+  if (S.agentMode && inc.state === "PLANNING") {
+    const refused = ((await api("GET", `/scenarios/${sid}/plan`)).j.decisions || [])
+      .find(d => d.verdict === "REFUSED" && d.guards.some(g => g.status === "refuse" && g.guard === "self-heal owner"));
+    if (refused) {
+      $("agent-approve").innerHTML = `<div class="why bad"><span class="pill p-stop">REFUSED LIVE</span> <b>${esc(refused.action.title)}</b> — the agent will not fight GitOps.
+        Merge the revert PR in Git, then tell the platform: the agent wakes and verifies it.
+        <div class="actions"><button class="primary" id="agent-git">Revert PR merged: fixed in Git</button></div></div>`;
+      $("agent-git").onclick = async () => {
+        const r = await post(`/scenarios/${sid}/fixed-in-git`, { actor: role(), action_id: refused.action.id, pull_request: "infra/mesh revert PR", reason: "revert PR merged" }), j = await r.json();
+        if (!r.ok) return alert(j.message);
+        watchAgent(0);
+      };
     }
   }
   const settled = runs.length && (!S.agentMode || ["AWAITING_APPROVAL", "EXECUTING", "VERIFYING", "RESOLVED", "ESCALATED", "NEEDS_REVIEW", "PLANNING"].includes(inc.state));
@@ -538,10 +582,12 @@ async function status() {
   const a = await (await fetch("/autonomy")).json();
   $("auto").className = `pill ${a.level === "L0" ? "p-stop" : a.level === "L1" ? "p-human" : "p-done"}`;
   $("auto").textContent = `Autonomy ${a.level}${a.level === "L0" ? " · KILL SWITCH ON" : ""}`;
+  $("l3").textContent = a.level === "L3" ? "Back to L2 (runner drives the stages)" : "Let the agent act (L3)"; $("l3").dataset.to = a.level === "L3" ? "L2" : "L3";
   $("kill").textContent = a.level === "L0" ? "Restore L2" : "Kill switch"; $("kill").dataset.to = a.level === "L0" ? "L2" : "L0";
 }
-$("l3").onclick = async () => {
-  const r = await post("/autonomy", { actor: role(), level: "L3", reason: "let the agent act, raised in the runner" });
+$("l3").onclick = async () => {  // L3: the agent drives new incidents; back to L2: the runner drives the 7 stages
+  const to = $("l3").dataset.to || "L3";
+  const r = await post("/autonomy", { actor: role(), level: to, reason: to === "L3" ? "let the agent act, raised in the runner" : "back to L2: the runner drives the stages" });
   if (!r.ok) alert(`${(await r.json()).message}. Switch "Acting as" to platform-demo or em-demo to raise it.`);
   status();
 };

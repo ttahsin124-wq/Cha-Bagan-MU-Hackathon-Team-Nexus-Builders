@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
@@ -148,6 +149,13 @@ class RejectRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=2000)
 
 
+class GitFixRequest(BaseModel):
+    actor: str = Field(..., min_length=1)
+    action_id: str = Field(..., min_length=1)
+    pull_request: str = Field("", max_length=300)  # link or id of the merged revert PR
+    reason: str = Field("", max_length=2000)
+
+
 class ReasonRequest(BaseModel):
     actor: str = Field(..., min_length=1)
     reason: str = Field("", max_length=2000)
@@ -165,7 +173,8 @@ class AgentRequest(BaseModel):
 
 
 def create_app(db_path: str | None = None, config_path: str | None = None, safety_path: str | None = None,
-               reasoner: Reasoner | None = None) -> FastAPI:
+               reasoner: Reasoner | None = None, worker_wait: float = 20.0) -> FastAPI:
+    """worker_wait: seconds the agent's verify_recovery waits for the worker to apply a submitted fix."""
     store = SqliteStore(db_path or os.environ.get("DB_PATH", "data/ops.db"))
     observations: ObservationStore = store
     audit: AuditStore = store
@@ -567,6 +576,32 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
             return submit(scenario, body, service)
         return {"replayed": False, "status": "pending", "submitted": event}
 
+    @app.post("/scenarios/{scenario}/fixed-in-git", status_code=201)
+    def fixed_in_git(scenario: str, body: GitFixRequest, later: BackgroundTasks, service: str = "payments-api"):
+        """A human reports that the fix landed through Git (the revert PR was merged and GitOps synced it): the path
+        for a live change the safety chain REFUSED. Recorded as submitted then executed via git, so verification
+        then measures it like any other fix. shortcut: simulated GitOps sync; a real adapter would read the cluster."""
+        if body.actor == AGENT:
+            raise ApiError(403, "HUMAN_ONLY", "the agent cannot report a Git merge", "a human merges the revert PR")
+        _, _, _, decisions = build_plan(scenario, service)
+        d = next((d for d in decisions if d.action.id == body.action_id), None)
+        if d is None or not d.action.change_id:
+            raise ApiError(404, "NOT_FOUND", f"unknown fix: {body.action_id}",
+                           "GET /scenarios/{id}/plan lists the actions; only a config fix can land through Git")
+        owner = next((g for g in d.guards if g.status == "refuse" and g.guard == "self-heal owner"), None)
+        if owner is None:  # otherwise this would be a way around a HOLD and its approval
+            raise ApiError(409, "NOT_A_GIT_FIX", f"{d.action.title} is {d.verdict}, not refused for a GitOps owner",
+                           "an ALLOWED or HELD fix goes through POST /actions (and its approval)")
+        move(scenario, "EXECUTING")  # from PLANNING only, like any action
+        entity, action = f"scenario-{scenario}", asdict(d.action)
+        note = {"action_id": d.action.id, "via": "git", "pull_request": body.pull_request, "reason": body.reason}
+        submitted = audit.append_event(entity, "action_submitted", body.actor, note)
+        executed = audit.append_event(entity, "action_executed", "gitops-sync", {
+            **note, "action": action, "result": cluster.apply(scenario, action)})
+        if autonomy()["level"] == "L3":  # the agent wakes and measures the Git fix like any other
+            later.add_task(autorun, scenario, f"fixed in Git by {body.actor}", service)
+        return {"events": [submitted, executed]}
+
     @app.post("/scenarios/{scenario}/verifications", status_code=201)
     def record_verification(scenario: str, body: ReasonRequest, service: str = "payments-api"):
         """Observe the indicator after the action. Recovered -> recovery_verified (closure may follow);
@@ -747,16 +782,31 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
             return r if r.get("refused") else {"events": [e["event_type"] for e in r["events"]], **propose_plan_(a)}
 
         def submit_action(a):
-            # one key per incident and action: a second agent run replays the first result, it never executes twice
-            r = guarded(submit, scenario, ActionRequest(actor=AGENT, action_id=a["action_id"],
-                                                        idempotency_key=f"agent-{scenario}-{a['action_id']}"), service)
+            # one key per attempt: a retry of the same attempt replays; a new attempt after a failed recovery is new
+            attempt = 1 + sum(e["event_type"] == "action_submitted" for e in audit.events(f"scenario-{scenario}"))
+            key = f"agent-{scenario}-{a['action_id']}-{attempt}"
+            r = guarded(submit, scenario, ActionRequest(actor=AGENT, action_id=a["action_id"], idempotency_key=key),
+                        service)
             return r if r.get("refused") else {"status": r["status"], "replayed": r["replayed"],
                                                "seq": r["submitted"]["seq"]}
+
+        def verify_recovery(a):
+            deadline = time.monotonic() + worker_wait  # the worker is its own process: give it time to apply
+            while incident(scenario).state == "EXECUTING" and time.monotonic() < deadline:
+                time.sleep(0.25)
+            r = guarded(record_verification, scenario, ReasonRequest(actor=AGENT, reason="agent verification"), service)
+            if r.get("refused"):
+                return r
+            result = next(e["note"] for e in r["events"] if e["event_type"] in ("recovery_verified", "recovery_failed"))
+            return {**{k: result.get(k) for k in ("cause_removed", "symptom_resolved", "sli_after", "objective",
+                                                  "live_value", "expected_value", "reason")},
+                    "events": [e["event_type"] for e in r["events"]], "state": incident(scenario).state}
 
         return {"query_metrics": query_metrics, "query_logs": query_logs, "get_trace": get_trace,
                 "list_changes": list_changes, "get_incident": get_incident, "propose_attribution": propose_attribution,
                 "propose_plan": propose_plan_, "open_revert_pr": open_revert_pr,
-                "record_attribution": record_attribution_, "record_plan": record_plan_, "submit_action": submit_action}
+                "record_attribution": record_attribution_, "record_plan": record_plan_, "submit_action": submit_action,
+                "verify_recovery": verify_recovery}
 
     def start_agent(scenario: str, service: str, planner, actor: str, trigger: str) -> dict:
         slo = compute(scenario, service)  # 404 for an unknown scenario or service

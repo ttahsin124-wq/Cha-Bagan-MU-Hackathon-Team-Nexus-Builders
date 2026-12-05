@@ -219,9 +219,9 @@ Object, field আর value **সবসময় database থেকে নেও�
 - **Kill switch:** `POST /autonomy {level: "L0"}`। যে কেউ নামাতে পারে, শুধু approver বাড়াতে পারে।
 - **নিজে থেকে শুরু হয়:** `safety.yaml`-এ `agent_autorun: rules` থাকলে নতুন incident এলেই agent চলে, আর মানুষ approve করলে আবার চলে। কাউকে বোতাম চাপতে হয় না।
 - **L3-এ নিজে কাজ করে:** `record_attribution`, `record_plan`, `submit_action`। মানুষ যে API ডাকে, agent-ও সেটাই ডাকে (actor `agent`), তাই একই validation, idempotency key আর safety chain পার হতে হয়।
-  - ALLOWED (H): cause আর plan লিখে নিজেই rollback submit করে।
+  - ALLOWED: cause আর plan লিখে নিজেই rollback submit করে, worker-এর জন্য অপেক্ষা করে, তারপর নিজেই verify করে (`verify_recovery`)। Fail হলে PLANNING-এ ফেরে, পরের run আরেকবার চেষ্টা করে, দ্বিতীয়বার fail হলে ESCALATED (H)। কখনো loop না।
   - HELD (A, F): approval চেয়ে থেমে যায়। মানুষ approve করলে নিজে জেগে উঠে submit করে।
-  - REFUSED (G): refusal-এর পাশ কাটায় না, revert PR প্রস্তাব করে।
+  - REFUSED (G): refusal-এর পাশ কাটায় না, revert PR প্রস্তাব করে। মানুষ Git-এ merge করে "Fixed in Git" চাপলে (`POST /scenarios/{id}/fixed-in-git`) agent নিজে জেগে verify করে। এটা শুধু GitOps refusal-এর জন্য, HELD fix-এ চলে না (409), agent নিজে ডাকতে পারে না (403)।
   - Agent কখনো approve করতে পারে না: actor `agent` দিয়ে approve করলে 403।
 - **Runner-এ দেখা:** platform-demo হয়ে "Let the agent act (L3)" চাপো, তারপর যেকোনো preset পাঠাও।
 - **Test:** [tests/test_agent.py](../tests/test_agent.py)
