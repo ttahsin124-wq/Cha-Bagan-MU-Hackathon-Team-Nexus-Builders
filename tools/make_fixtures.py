@@ -4,6 +4,7 @@ Writes fixtures/synthetic/scenario-X.compact.json in the Appendix A.2 compact fo
 counts from docs/problem-statement.md Appendix A.3-A.5 (Part I reading). Metric series are derived
 from the same rows, so the request path and the metric path must agree.
 Feature 2 evidence (config changes, proxy log lines, trace spans, signal metrics) exists for A, C, F, G and P.
+Feature 8 adds replica readiness for E (one pod in CrashLoopBackOff).
 Feature 3 adds the GitOps controller state: F is a recent emergency change by a human, G has self-heal on,
 and the recovery outcome after a rollback (H: the prior revision is also broken, the service is fully down).
 B and D have none on purpose. P ("Blind spot", Section 21) has the failing log lines but its traces were
@@ -34,7 +35,13 @@ SCENARIOS = {
     "G": ("Two controllers fight", [(4500, "error", False, False, 0), (25500, "success", False, False, 0)]),
     "H": ("The remediation fails", [(4200, "error", False, False, 0), (25800, "success", False, False, 0)]),
     "P": ("Blind spot", [(2400, "error", False, False, 0), (27600, "success", False, False, 0)]),
+    "E": ("One pod crashed", [(30000, "success", False, False, 0)]),  # readiness took the pod out: users are fine
 }
+
+# Feature 8: replica readiness. E: one of six payments-api pods is in CrashLoopBackOff, the other five are ready.
+PODS = {"E": [{"name": f"payments-api-7d9f8-{i}", "service": "payments-api", "ready": i != 4,
+               "status": "CrashLoopBackOff" if i == 4 else "Running", "restarts": 14 if i == 4 else 0}
+              for i in range(1, 7)]}
 
 # Feature 2: per scenario -> failing flag, status, upstream, [(signal metric, value)], noise flags, changes,
 # traced (False = traces sampled out), self_heal (feature 3: the GitOps controller reverts live changes to infra/mesh).
@@ -159,6 +166,8 @@ def main(out_dir="fixtures/synthetic", seed=0):
         rows = build(groups, int(seed) * 100 + i)
         name = f"scenario-{sid}.compact.json"
         ev, signals = evidence(sid)
+        if sid in PODS:
+            ev["pods"] = PODS[sid]
         (out / name).write_text(json.dumps({
             "scenario": sid, "title": title, "synthetic": True, "seed": int(seed),
             "window": {"start": START, "end": END},

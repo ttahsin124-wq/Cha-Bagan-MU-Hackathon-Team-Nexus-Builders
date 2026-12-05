@@ -55,6 +55,8 @@ class SqliteStore:
                 (fx.scenario, c.name, "controller", json.dumps(asdict(c))) for c in fx.controllers])
             self.db.executemany("INSERT OR IGNORE INTO evidence VALUES (?,?,?,?)", [
                 (fx.scenario, f"RCV-{i:03d}", "recovery", json.dumps(r)) for i, r in enumerate(fx.recovery, start=1)])
+            self.db.executemany("INSERT OR IGNORE INTO evidence VALUES (?,?,?,?)", [
+                (fx.scenario, p["name"], "pod", json.dumps(p)) for p in fx.pods])
             return self.db.total_changes - before
 
     def _read(self, sql, params=()):
@@ -101,6 +103,10 @@ class SqliteStore:
     def recovery(self, scenario):
         """Fixture outcomes after a change: [{kind, target, field, value, requests, errors}]."""
         return self._evidence(scenario, "recovery")
+
+    def pods(self, scenario):
+        """Replica readiness, when the fixture has it: [{name, service, ready, status, restarts}]."""
+        return self._evidence(scenario, "pod")
 
     def _event(self, entity_id, event_type, actor, note):
         """Caller holds the lock and the transaction."""

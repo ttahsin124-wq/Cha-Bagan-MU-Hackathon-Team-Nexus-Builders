@@ -20,6 +20,7 @@ class Fixture:
     spans: list[Span] = field(default_factory=list)
     controllers: list[Controller] = field(default_factory=list)
     recovery: list[dict] = field(default_factory=list)  # what the indicator does after a config change (sim cluster)
+    pods: list[dict] = field(default_factory=list)  # feature 8, optional: replica readiness
 
 
 def load_fixture(path: str | Path) -> Fixture:
@@ -64,5 +65,7 @@ def parse_fixture(data: dict, default_id: str = "") -> Fixture:
                    for c in ev.get("controllers", [])]  # optional: feature 3 cluster state
     recovery = [{"kind": r["kind"], "target": r["target"], "field": r["field"], "value": str(r["value"]),
                  "requests": int(r["requests"]), "errors": int(r["errors"])} for r in ev.get("recovery", [])]
+    pods = [{"name": p["name"], "service": p["service"], "ready": bool(p["ready"]), "status": p.get("status", ""),
+             "restarts": int(p.get("restarts", 0))} for p in ev.get("pods", [])]
     return Fixture(scenario, data.get("title", scenario), start, end, requests, metrics, changes, logs, spans,
-                   controllers, recovery)
+                   controllers, recovery, pods)

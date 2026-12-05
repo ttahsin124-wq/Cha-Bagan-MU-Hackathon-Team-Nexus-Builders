@@ -23,6 +23,7 @@ from app.adapters.telemetry.generate import incident_fixture
 from app.adapters.store.sqlite import SqliteStore
 from app.core.lifecycle import TRANSITIONS, InvalidTransition, fold, require, verify
 from app.core.agent.loop import LEVELS, RulesPlanner, run_agent
+from app.core.blast.radius import assess
 from app.core.attribution.attribute import FAILING, attribute, no_incident, unknown_evidence
 from app.core.attribution.guard import bundle, check_proposal, reconcile, suspected_injection
 from app.core.safety.chain import check, propose_plan
@@ -382,6 +383,17 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         # When nothing crossed a threshold the chain is still returned, for information only (e.g. C: the shed limit).
         return {"scenario": scenario, "no_incident": slo["no_incident"], **asdict(chain),
                 "evidence": {i: records[i] for i in sorted(cited)}, "reasoning": reasoning}
+
+    @app.get("/scenarios/{scenario}/blast-radius")
+    def blast_radius(scenario: str, service: str = "payments-api"):
+        """R3: severity with its reason, what is affected by name (routes, pods, canary), and the internal rate
+        beside the user-visible one with the retry amplification factor and its counters."""
+        slo, chain, _, _ = build_chain(scenario, service)  # same 404s; the guarded chain decides UNATTRIBUTED
+        policy, requests = load_policy(service, config), observations.requests(scenario)
+        ev = evaluate(requests, policy, *observations.window(scenario))
+        b = assess(ev, requests, policy.exclusions, observations.metrics(scenario), evidence.pods(scenario),
+                   None if slo["no_incident"] else chain)
+        return {"scenario": scenario, "service": service, **asdict(b)}
 
     @app.post("/scenarios/{scenario}/attributions", status_code=201)
     def record_attribution(scenario: str, body: EvaluationRequest, service: str = "payments-api"):

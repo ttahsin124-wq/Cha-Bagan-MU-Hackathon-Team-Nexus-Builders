@@ -22,6 +22,7 @@ class EvidenceStore(Protocol):
     def logs(self, scenario: str) -> list[LogLine]: ...
     def spans(self, scenario: str) -> list[Span]: ...
     def controllers(self, scenario: str) -> list[Controller]: ...  # feature 3: who else writes to the cluster
+    def pods(self, scenario: str) -> list[dict]: ...  # feature 8: replica readiness (optional)
 
 
 class ActionStore(Protocol):

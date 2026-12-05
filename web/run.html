@@ -310,6 +310,11 @@ const RUN = {
     await api("POST", `/scenarios/${S.sid}/evaluations`, { actor: role() });
     const ev = r.j.request_path, m = r.j.metric_path, dash = (m || ev).error_rate_unfiltered;
     const fired = ev.tiers.filter(t => t.fires).map(t => t.name);
+    const b = (await api("GET", `/scenarios/${S.sid}/blast-radius`)).j, rt = b.retries;
+    const sev = `<div class="why"><span class="pill ${{"SEV-1": "p-stop", "SEV-2": "p-human", "SEV-3": "p-done"}[b.severity] || "p-info"}">${esc(b.severity)}</span>
+      ${esc(b.reason)}.${b.radius.length ? `<br>Blast radius: <b>${b.radius.map(esc).join(", ")}</b>, nothing wider (not the whole namespace or team).` : ""}
+      ${rt.amplification_factor > 1.01 ? `<br>Retries: internal ${pct(rt.internal_error_rate)} vs real users ${pct(rt.user_error_rate)}, amplification ${rt.amplification_factor}x
+      (<code>upstream_rq_retry</code> ${n(rt.upstream_rq_retry)} of <code>upstream_rq_total</code> ${n(rt.upstream_rq_total)}). The budget is charged on real users only.` : ""}</div>`;
     const kp = `<div class="kpis"><div class="kpi"><b>${pct(dash)}</b><span>dashboard error rate (raw)</span></div>
       <div class="kpi ${ev.pages ? "hot" : "good"}"><b>${pct(ev.error_rate)}</b><span>real users failing · SLI ${pct(ev.sli)}</span></div>
       <div class="kpi"><b>${pct(ev.objective)}</b><span>objective</span></div><div class="kpi ${ev.pages ? "hot" : ""}"><b>${x(ev.burn_rate)}</b><span>burn rate</span></div>
@@ -318,12 +323,13 @@ const RUN = {
       `<tr><td><code>${esc(e.rule)}</code> <span class="sub">${esc(e.reason)}</span></td><td>${n(e.removed)}</td><td>${pct(e.error_rate_without_rule)}</td></tr>`).join("")}</tbody></table>`;
     if (r.j.no_incident) {
       set("observe", "info", `<p class="headline"><span class="pill p-done">NOT BURNING</span> Real users are fine: no page, nothing to fix.</p>${kp}
-        <div class="why good">${esc(r.j.no_incident)}. The dashboard shows ${pct(dash)}, but after removing canary, 429 sheds and retries only ${pct(ev.error_rate)} of real users fail.</div>`);
+        <div class="why good">${esc(r.j.no_incident)}. The dashboard shows ${pct(dash)}, but after removing canary, 429 sheds and retries only ${pct(ev.error_rate)} of real users fail.</div>${sev}`);
+      if (b.severity === "SEV-2") banner("ok", `SEV-2: confined to the ${b.scope}`, `${esc(b.reason)}. No page, and the service is not blamed.`); else
       banner("ok", "Not an incident", "The dashboard looked red, but users are fine. The platform does not page and does not act: it knows when not to act.");
       S.ended = true; return false;
     }
     set("observe", "done", `<p class="headline"><span class="pill p-stop">BURNING</span> ${pct(ev.error_rate)} of real users fail: ${x(ev.burn_rate)} faster than the budget allows. ${fired.length ? `Page tier ${esc(fired.join(", "))} fired.` :
-      "No page tier fired yet: the long windows are mostly assumed-clean history (assume_clean_history in slo.yaml)."}</p>${kp}`);
+      "No page tier fired yet: the long windows are mostly assumed-clean history (assume_clean_history in slo.yaml)."}</p>${sev}${kp}`);
     return true;
   },
 

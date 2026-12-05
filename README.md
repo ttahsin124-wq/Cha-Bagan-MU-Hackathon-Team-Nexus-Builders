@@ -149,6 +149,8 @@ The operator chooses the wait window (5 or 10 minutes) and gets a clear act / wa
 - SEV-3: no user impact.
 - UNATTRIBUTED: evidence insufficient.
 
+Built: `app/core/blast/radius.py`, `GET /scenarios/{id}/blast-radius`, and a severity line in the runner's "Is it burning?" stage. With 5-minute fixtures the long window cannot fill, so SEV-1 is given when the page tier's short window crosses 14.4x and the long window is not yet covered; the reason says so. Scenario E (one of six pods in CrashLoopBackOff, no burn) comes out SEV-2 with the pod named and the radius limited to that replica. Scenario D shows internal 11.1% vs user-visible 4.0%, amplification 2.78x (errata reading: 3,600 / 32,400 failed attempts), 3 attempts per failed request, from `upstream_rq_retry` / `upstream_rq_total`.
+
 *Scenarios D, E, N, O.*
 
 **F9 · Safe, idempotent execution with audit (R5).** Actions run in a separate worker, never inside a web request. The action, its outbox row and its history event are saved in one transaction. A second identical submission returns the original result and is recorded as `action_replayed`. The side effect is never applied twice. Validation runs in this order: fields → IDs → idempotency → approval → state → safety chain, and each error has its own code: `APPROVAL_MISSING` (names the approver role and the human whose change it is), `INVALID_TRANSITION` (names the current state), or the refusing guard's name (`SELF_HEAL_OWNER`, `AUTONOMY_LEVEL`). Every refusal is recorded as `action_rejected`. *Scenarios F, G.*
@@ -209,10 +211,10 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 
 | How we stay correct | Status |
 |---|---|
-| **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ features 1, 2, 3, 9, 10 · ⏳ F8 severity and later features |
+| **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ features 1, 2, 3, 8, 9, 10 |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
 | **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D, P |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, Q (injection flag) and R (faulty model) (151 tests) · ⏳ E, I–O |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, E, Q (injection flag) and R (faulty model) (159 tests) · ⏳ I–O |
 | **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
 | **No hard-coding.** No scenario ID, record ID or result number appears in `app/core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
 | **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m tools.make_fixtures <dir> <seed>`, tested |
@@ -227,8 +229,8 @@ Priority if time runs short: **F1 → F2 → F3 → F8 → F9 → F10 → F5 →
 | Round (time) | M1 Backend / Data | M2 AI / Policy | M3 Frontend / Storyteller |
 |---|---|---|---|
 | 1 · ~H4 · Is it burning? ✅ | F1 ✅ SLI, exclusions, burn ladder, store, API, rule-toggle endpoint | ✅ Architecture test, scenario A–D tests, CI | ✅ F1 card, rule toggles, README |
-| 2 · ~H8 · What broke? ✅ | F8 blast radius and severity ⏳; failure-mode classifier ✅ | F2 causal chain ✅ (rules + LLM with guardrails ✅), decline path ✅; F7 input wrapping and injection flag ✅ | Evidence drawer with clickable chain links; severity badge |
-| 3 · ~H12 · Safe to act? Tag `v0.1` | F3 safety chain ✅; F9 idempotent actions + outbox + worker ✅; F10 verify and close ✅; F4 calculator ⏳ | F5 conflict prediction ⏳; scenario F, G, H tests ✅, E ⏳ | Refusal card, approve button, cost-of-waiting line, history |
+| 2 · ~H8 · What broke? ✅ | F8 blast radius and severity ✅; failure-mode classifier ✅ | F2 causal chain ✅ (rules + LLM with guardrails ✅), decline path ✅; F7 input wrapping and injection flag ✅ | Evidence drawer with clickable chain links; severity badge |
+| 3 · ~H12 · Safe to act? Tag `v0.1` | F3 safety chain ✅; F9 idempotent actions + outbox + worker ✅; F10 verify and close ✅; F4 calculator ⏳ | F5 conflict prediction ⏳; scenario E, F, G, H tests ✅ | Refusal card, approve button, cost-of-waiting line, history |
 | 4 · ~H16 · Bounded agent ✅ (F11) | F12 nginx + two API instances, degraded mode | F11 agent loop, budgets, kill switch, faulty model; F7 injection flagging; F6 question | Autonomy switcher, kill switch, trajectory replay, question card |
 | 5 · ~H20 · Production depth | F13 self-telemetry and 3 alerts | F5 revert-PR saga; F6 memory reuse; F13 calibration | Post-incident review view, deck, 3-minute demo |
 
@@ -248,9 +250,10 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 | F3 Safety chain + approvals | ✅ implemented | `tests/test_feature3.py` (F held, G refused, guard order) |
 | F9 Idempotent execution | ✅ implemented, cluster **simulated** | `tests/test_lifecycle.py` (replay, outbox, worker race, one transaction) |
 | F10 Verify, close, escalate | ✅ implemented, after-fix telemetry **simulated** | `tests/test_lifecycle.py` (A closed, H escalated, reopen) |
-| F4–F6, F8, F12, F13 | ⏳ planned | |
+| F8 Blast radius + severity | ✅ SEV-1/2/3/UNATTRIBUTED with the reason, radius by name, retry amplification | `tests/test_blast.py` (A, B, C, D, E, G, P) |
+| F4–F6, F12, F13 | ⏳ planned | |
 
-**151 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
+**159 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ### Feature 1 in detail
 
@@ -477,6 +480,7 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `GET` | `/scenarios/{id}/slo?exclusions=rate_limited,retry_attempt` | Same, with the viewer's rule choice (comma-separated; empty = no rules). View only: the config file is never changed |
 | `POST` | `/scenarios/{id}/evaluations` | Body `{"actor": "sre-demo", "exclusions": [...]}` (`exclusions` optional; omit to use the config). Records an `indicator_computed` event. Returns `201 {event, evaluation}` |
 | `GET` | `/history/{entity_id}` | Append-only decision history, e.g. `scenario-B` |
+| `GET` | `/scenarios/{id}/blast-radius?service=payments-api` | F8: `{severity: SEV-1\|SEV-2\|SEV-3\|UNATTRIBUTED, reason, scope: service\|pod\|canary\|none, radius, page_threshold, page_burn, routes: [{service, route, requests, errors, error_rate}], canary, pods: {total, ready, unready}, retries: {internal_error_rate, user_error_rate, amplification_factor, attempts_per_failed_request, upstream_rq_total, upstream_rq_retry, load_amplification}}`. Read-only |
 | `GET` | `/scenarios/{id}/causal-chain?service=payments-api` | F2 (also returns `reasoning`: adapter, model, ms, tokens, outcome, violations, the model's raw proposal, suspected injections): `{confidence: supported\|correlated\|insufficient, links: [{step, claim, evidence}], missing, failure_mode, upstream, flag_counts, ruled_out, explanation, cause, no_incident, evidence: {id: record}}`. Links run change → field → flag → signal → span; each cited id opens in `evidence`. `cause` names object, field, old/new value and commit when supported. A 503 with no Envoy flag is a *genuine upstream error* and is never blamed on a mesh field. When nothing is missing for one link it checks the rest, so `missing` lists every gap (scenario P, blind spot). `no_incident` is set when no window crossed its threshold (B: the canary; C: the rate limiter): nothing is attributed. Read-only |
 | `POST` | `/scenarios/{id}/attributions` | F2: body `{actor}`. Writes `cause_attributed` (with object, field, previous/current value, change event, evidence ids, ruled-out ids) or `cause_declined` (with the reason and `review_requested: true`) to history. `409 NOT_BURNING` when `no_incident` is set |
 | `GET` | `/scenarios/{id}/plan` | F3: `{no_incident, confidence, decided_at, autonomy_level, approvers, ladder, decisions: [{action: {id, level, title, idempotency, reversible, reversibility, blast_radius, blast_scope, ...}, verdict: ALLOWED\|HELD\|REFUSED, reason, guards: [{guard, status: pass\|hold\|refuse\|not checked, reason}]}]}`. Read-only |
