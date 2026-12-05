@@ -215,8 +215,15 @@ Object, field আর value **সবসময় database থেকে নেও�
 - **কী কাজ করে:** একজন investigator-এর মতো নিজে ঠিক করে কোন tool ডাকবে, ফল দেখে পরের ধাপ বাছে। কিন্তু প্রতিটা call-এর আগে code check করে ([app/core/agent/loop.py](../app/core/agent/loop.py))।
 - **Tool (৭টা):** `list_changes`, `query_logs`, `query_metrics`, `get_trace` (শুধু পড়ে), `propose_attribution`, `propose_plan` (dry run), `open_revert_pr` (শুধু L3, dry run)। Approve, execute বা autonomy বদলানোর কোনো tool নেই।
 - **প্রতি ধাপে check:** allowlist, argument-এর type, autonomy (L0 হলে থামে), budget (৮ step, ৮ call, ৩০k token, ৯০ s), একই call দুবার = loop → escalate।
-- **Output:** `finished` / `escalated` / `stopped`, agent-এর সারাংশ, আর প্রতিটা ধাপের trajectory (input digest, tool, args, guardrail, result, token, ms)। `agent_run` event-এ জমা হয়, incident-এর state বদলায় না।
+- **Output:** `finished` / `escalated` / `stopped`, agent-এর সারাংশ, আর প্রতিটা ধাপের trajectory (input digest, tool, args, guardrail, result, token, ms)। `agent_run` event-এ জমা হয়। L3-এর নিচে incident-এর state বদলায় না।
 - **Kill switch:** `POST /autonomy {level: "L0"}`। যে কেউ নামাতে পারে, শুধু approver বাড়াতে পারে।
+- **নিজে থেকে শুরু হয়:** `safety.yaml`-এ `agent_autorun: rules` থাকলে নতুন incident এলেই agent চলে, আর মানুষ approve করলে আবার চলে। কাউকে বোতাম চাপতে হয় না।
+- **L3-এ নিজে কাজ করে:** `record_attribution`, `record_plan`, `submit_action`। মানুষ যে API ডাকে, agent-ও সেটাই ডাকে (actor `agent`), তাই একই validation, idempotency key আর safety chain পার হতে হয়।
+  - ALLOWED (H): cause আর plan লিখে নিজেই rollback submit করে।
+  - HELD (A, F): approval চেয়ে থেমে যায়। মানুষ approve করলে নিজে জেগে উঠে submit করে।
+  - REFUSED (G): refusal-এর পাশ কাটায় না, revert PR প্রস্তাব করে।
+  - Agent কখনো approve করতে পারে না: actor `agent` দিয়ে approve করলে 403।
+- **Runner-এ দেখা:** platform-demo হয়ে "Let the agent act (L3)" চাপো, তারপর যেকোনো preset পাঠাও।
 - **Test:** [tests/test_agent.py](../tests/test_agent.py)
 
 ---

@@ -121,9 +121,13 @@ def load_safety(path: str | Path = "app/config/safety.yaml") -> SafetyPolicy:
     attempts = cfg.get("max_verify_attempts", 2)
     if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 1:
         raise ValueError(f"max_verify_attempts must be a whole number of at least 1, e.g. 2 (got {attempts!r})")
+    autorun = cfg.get("agent_autorun", "off")
+    autorun = "off" if autorun is False else autorun  # YAML reads a bare off as false
+    if autorun not in ("off", "rules", "model"):
+        raise ValueError(f"agent_autorun must be off, rules or model (got {autorun!r})")
     return SafetyPolicy(cfg["emergency_pattern"], minutes, cfg["automation_principals"], level, radius,
                         {r: tuple(map(str, k)) for r, k in repos.items()}, tuple(map(str, ladder)),
-                        tuple(map(str, approvers)), attempts)
+                        tuple(map(str, approvers)), attempts, autorun)
 
 
 def load_env_file(path: str | Path = ".env") -> None:

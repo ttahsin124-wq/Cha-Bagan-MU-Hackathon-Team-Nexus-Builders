@@ -72,6 +72,7 @@
     <label class="sub">Acting as <select id="role"><option>sre-demo</option><option>platform-demo</option><option>payments-owner</option><option>em-demo</option></select></label>
     <span id="ai" class="pill p-wait">AI …</span>
     <span id="auto" class="pill p-wait">Autonomy …</span>
+    <button id="l3" class="link" title="needs an approver role">Let the agent act (L3)</button>
     <button id="kill" class="primary danger" style="padding:6px 12px">Kill switch</button>
     <a href="/" class="sub">Operator console →</a>
   </div>
@@ -129,8 +130,10 @@
     </div>
     <div id="stages"></div>
     <div class="panel" id="agent-panel" hidden>
-      <h2>Optional · let the bounded agent investigate this incident</h2>
-      <p class="sub">The agent picks allowlisted tools one by one; code checks every call. It only proposes: it never approves, executes or changes the incident.</p>
+      <h2>Bounded agent · it starts by itself on every new incident</h2>
+      <p class="sub">The agent picks allowlisted tools one by one; code checks every call. Up to L2 it only proposes. At L3 it acts
+        through the same guarded commands a human uses (attribution, plan, submit) — it never approves: a HELD fix waits for a human, then the agent resumes.</p>
+      <div id="agent-approve"></div>
       <div class="actions"><button class="primary" id="agent-model">Run agent (AI)</button><button class="link" id="agent-rules">Run with rules planner (instant)</button><span class="sub" id="agent-msg"></span></div>
       <div id="agent-out"></div>
     </div>
@@ -277,8 +280,16 @@ async function start(src) {
   set("collect", fresh ? "done" : "human", `<p class="headline">Incident <b>${esc(S.sid)}</b>${src.created ? ` created from ${n(src.created.records)} records` : " loaded from the store"} · state <code>${esc(inc.j.state)}</code></p>
     ${fresh ? "" : `<div class="why">This incident was handled before (state ${esc(inc.j.state)}). History is append-only, so later stages may refuse to repeat a step. Send a new incident to see the whole flow.</div>`}`);
   cursor = 1; $("agent-panel").hidden = false; $("agent-out").innerHTML = "";
-  banner("", `Incident ${S.sid} received`, "Running the pipeline…");
   draw(); loadOld();
+  const level = (await (await fetch("/autonomy")).json()).level;
+  if (src.created && level === "L3") {  // the agent acts on its own: the page watches instead of driving the stages
+    S.ended = true; S.agentMode = true;
+    banner("", `Incident ${S.sid}: the agent is handling it (autonomy L3)`, "It records the cause and the plan, and submits an ALLOWED fix. A HELD fix waits for your approval below.");
+    $("agent-panel").scrollIntoView({ behavior: "smooth" });
+    return watchAgent(0);
+  }
+  banner("", `Incident ${S.sid} received`, "Running the pipeline…");
+  if (src.created) watchAgent(0);  // the automatic investigation appears in the agent panel
   if (mode() === "auto") go();
 }
 const mode = () => document.querySelector("input[name=mode]:checked").value;
@@ -481,8 +492,38 @@ async function agent(planner) {
   const r = await post(`/scenarios/${S.sid}/agent-runs`, { actor: role(), planner }), j = await r.json();
   $("agent-msg").textContent = "";
   if (!r.ok) return ($("agent-out").innerHTML = `<p class="err">${esc(j.message)}</p>`);
-  const a = j.event.note, cls = s => s.startsWith("blocked") ? "g-refuse" : s === "dry run" ? "g-hold" : "g-pass";
-  $("agent-out").innerHTML = `<p class="headline"><span class="pill ${a.outcome === "finished" ? "p-done" : a.outcome === "stopped" ? "p-stop" : "p-human"}">${esc(a.outcome.toUpperCase())}</span> ${esc(a.reason)}</p>
+  watchAgent(0);
+}
+async function watchAgent(tries) {  // the automatic run happens after the incident is stored: poll briefly
+  const sid = S.sid, runs = (await api("GET", `/scenarios/${sid}/agent-runs`)).j || [];
+  if (sid !== S.sid) return;
+  const inc = (await api("GET", `/scenarios/${sid}/incident`)).j;
+  $("agent-out").innerHTML = runs.length ? runs.slice().reverse().map(e => runHtml(e.note, e.actor)).join("<hr>") : `<p class="sub">waiting for the agent…</p>`;
+  $("agent-approve").innerHTML = "";
+  if (S.agentMode) {
+    banner(inc.state === "AWAITING_APPROVAL" ? "" : "ok", `Incident ${sid} · state ${inc.state}`,
+      inc.state === "AWAITING_APPROVAL" ? "The agent asked for approval and stopped. Only a human approver can release the hold." :
+      inc.state === "EXECUTING" ? "The agent submitted the fix through the safety chain; the worker applies it once." :
+      esc(runs.at(-1)?.note.summary || `The agent stopped at ${inc.state}.`) + " Every step is in the trajectory below and in the history.");
+    if (inc.state === "AWAITING_APPROVAL") {
+      const held = ((await api("GET", `/scenarios/${sid}/plan`)).j.decisions || []).find(d => d.verdict === "HELD");
+      if (held) {
+        $("agent-approve").innerHTML = `<div class="why"><span class="pill p-human">HELD</span> <b>${esc(held.action.title)}</b> — ${esc(held.reason)}
+          <div class="actions"><button class="primary" id="agent-ok">Approve as ${esc(role())}</button></div></div>`;
+        $("agent-ok").onclick = async () => {
+          const r = await post(`/scenarios/${sid}/approvals`, { actor: role(), action_id: held.action.id }), j = await r.json();
+          if (!r.ok) return alert(`${j.message}. Switch "Acting as" to platform-demo or em-demo.`);
+          watchAgent(0);  // the approval wakes the agent; it resumes by itself
+        };
+      }
+    }
+  }
+  const settled = runs.length && (!S.agentMode || ["AWAITING_APPROVAL", "EXECUTING", "VERIFYING", "RESOLVED", "ESCALATED", "NEEDS_REVIEW", "PLANNING"].includes(inc.state));
+  if (tries < 15 && !(settled && tries > 1)) setTimeout(() => watchAgent(tries + 1), 1500);
+}
+function runHtml(a, actor) {
+  const cls = s => s.startsWith("blocked") ? "g-refuse" : s === "dry run" ? "g-hold" : "g-pass";
+  return `<p class="sub">${esc(a.trigger || `started by ${actor}`)}</p><p class="headline"><span class="pill ${a.outcome === "finished" ? "p-done" : a.outcome === "stopped" ? "p-stop" : "p-human"}">${esc(a.outcome.toUpperCase())}</span> ${esc(a.reason)}</p>
     ${a.summary ? `<p><b>Agent:</b> ${esc(a.summary)}</p>` : ""}<p class="sub">${a.steps.length}/${a.budget.max_steps} steps · ${a.tool_calls} tool calls · ${n(a.tokens)} tokens · ${a.seconds} s · planner ${esc(a.planner)} · autonomy ${esc(a.autonomy)}</p>
     <table><thead><tr><th>#</th><th>Tool</th><th>Guardrail</th><th>ms</th></tr></thead><tbody>${a.steps.map(s =>
       `<tr><td>${s.n}</td><td><code>${esc(s.tool ?? "finish")}</code> <span class="sub">${Object.keys(s.args).length ? esc(JSON.stringify(s.args)) : ""}</span></td><td class="${cls(s.guardrail)}">${esc(s.guardrail)}</td><td>${n(s.ms)}</td></tr>`).join("")}</tbody></table>`;
@@ -499,6 +540,11 @@ async function status() {
   $("auto").textContent = `Autonomy ${a.level}${a.level === "L0" ? " · KILL SWITCH ON" : ""}`;
   $("kill").textContent = a.level === "L0" ? "Restore L2" : "Kill switch"; $("kill").dataset.to = a.level === "L0" ? "L2" : "L0";
 }
+$("l3").onclick = async () => {
+  const r = await post("/autonomy", { actor: role(), level: "L3", reason: "let the agent act, raised in the runner" });
+  if (!r.ok) alert(`${(await r.json()).message}. Switch "Acting as" to platform-demo or em-demo to raise it.`);
+  status();
+};
 $("kill").onclick = async () => {
   const to = $("kill").dataset.to || "L0";
   const r = await post("/autonomy", { actor: role(), level: to, reason: to === "L0" ? "kill switch pressed in the runner" : "restored in the runner" });

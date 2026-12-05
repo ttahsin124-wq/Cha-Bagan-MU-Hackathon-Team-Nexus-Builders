@@ -6,6 +6,7 @@ autonomy_level: L2                      # L0 kill switch | L1 propose only | L2 
 max_auto_blast_radius: 1                # config objects one action may change without approval
 approvers: [platform-demo, em-demo]     # roles that may release a HELD action
 max_verify_attempts: 2                  # failed recoveries before escalating to a human (never loop)
+agent_autorun: rules                    # off | rules | model: the agent starts on each new incident and after an approval
 repositories:                           # which repository (and so which GitOps controller) owns each kind
   infra/mesh: [DestinationRule, VirtualService, EnvoyFilter]
   infra/services: [Deployment, Service, Rollout]

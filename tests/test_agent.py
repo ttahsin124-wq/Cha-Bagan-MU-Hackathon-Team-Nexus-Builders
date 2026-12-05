@@ -28,7 +28,12 @@ def env(tmp_path, fixtures_dir):
     slo.write_text((HERE / "slo.test.yaml").read_text(encoding="utf-8"), encoding="utf-8")
     safety.write_text((HERE / "safety.test.yaml").read_text(encoding="utf-8"), encoding="utf-8")
     seed(str(fixtures_dir), str(db))
-    return lambda reasoner=None: TestClient(create_app(str(db), str(slo), str(safety), reasoner=reasoner))
+
+    def make(reasoner=None, autorun="off"):
+        safety.write_text((HERE / "safety.test.yaml").read_text(encoding="utf-8") + f"agent_autorun: {autorun}\n",
+                          encoding="utf-8")
+        return TestClient(create_app(str(db), str(slo), str(safety), reasoner=reasoner))
+    return make
 
 
 def run(c, sid="A", planner="rules", actor="sre-demo"):
@@ -145,3 +150,64 @@ def test_model_planner_drives_the_tools_through_the_guardrails(env):
     agent_calls = [s for s in seen if "bounded incident agent" in s["messages"][0]["content"]]
     assert len(agent_calls) == 3 and r["tokens"] == 1500
     assert "<untrusted>" in agent_calls[1]["messages"][1]["content"]  # commit messages reach it as data
+
+
+def history(c, sid):
+    return [f"{e['event_type']}:{e['actor']}" for e in c.get(f"/history/scenario-{sid}").json()]
+
+
+def l3(c):
+    assert c.post("/autonomy", json={"actor": "platform-demo", "level": "L3", "reason": "let it act"}).status_code == 201
+
+
+def test_l3_agent_acts_only_through_the_guarded_commands(env):
+    """H: an old change, the rollback is ALLOWED, so at L3 the agent records the cause and the plan and submits it."""
+    c = env()
+    l3(c)
+    r = run(c, "H")
+    assert [s["guardrail"] for s in r["steps"] if s["tool"] in ("record_attribution", "record_plan", "submit_action")]         == ["acting (L3)"] * 3
+    assert c.get("/scenarios/H/incident").json()["state"] == "EXECUTING"
+    assert history(c, "H")[:3] == ["cause_attributed:agent", "plan_proposed:agent", "action_submitted:agent"]
+    run(c, "H")  # a second run finds nothing to do: it never executes twice
+    assert history(c, "H").count("action_submitted:agent") == 1
+
+
+def test_l3_agent_respects_a_refusal(env):
+    """G: the safety chain refuses the live rollback; the agent does not act around it, it proposes a revert PR."""
+    c = env()
+    l3(c)
+    r = run(c, "G")
+    assert "submit_action" not in [s["tool"] for s in r["steps"]] and "REFUSED" in r["summary"]
+    assert next(s for s in r["steps"] if s["tool"] == "open_revert_pr")["guardrail"] == "dry run"
+    assert "action_refused:agent" in history(c, "G") and c.get("/scenarios/G/incident").json()["state"] == "PLANNING"
+
+
+def test_agent_starts_on_a_new_incident_waits_for_a_human_and_resumes_after_approval(env, fixtures_dir):
+    c = env(autorun="rules")
+    l3(c)
+    doc = json.loads((Path(fixtures_dir) / "scenario-A.compact.json").read_text(encoding="utf-8")) | {"scenario": "NEW1"}
+    assert c.post("/scenarios", json=doc).status_code == 201  # nobody starts the agent
+    first = c.get("/scenarios/NEW1/agent-runs").json()
+    assert len(first) == 1 and first[0]["note"]["trigger"] == "new incident" and "HELD" in first[0]["note"]["summary"]
+    assert c.get("/scenarios/NEW1/incident").json()["state"] == "AWAITING_APPROVAL"
+    held = next(d for d in c.get("/scenarios/NEW1/plan").json()["decisions"] if d["verdict"] == "HELD")["action"]["id"]
+    assert c.post("/scenarios/NEW1/approvals", json={"actor": "agent", "action_id": held}).status_code == 403
+    assert c.post("/scenarios/NEW1/approvals", json={"actor": "platform-demo", "action_id": held}).status_code == 201
+    runs = c.get("/scenarios/NEW1/agent-runs").json()
+    assert runs[-1]["note"]["trigger"] == "approval granted by platform-demo"
+    assert c.get("/scenarios/NEW1/incident").json()["state"] == "EXECUTING"
+    assert history(c, "NEW1")[-2] == "action_submitted:agent"
+
+
+def test_act_tools_need_l3_and_are_not_offered_below_it():
+    assert check_call("submit_action", {"action_id": "x"}, "L2") == "blocked: submit_action needs autonomy L3 (now L2)"
+    seen = {}
+
+    class Peek:
+        name = "peek"
+
+        def next_step(self, goal, tools, history):
+            seen.update(tools)
+            return {"finish": "done"}, {}
+    run_agent("g", Peek(), {}, lambda: "L2")
+    assert "submit_action" not in seen and "get_incident" in seen

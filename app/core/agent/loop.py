@@ -4,6 +4,9 @@ code decides whether the call may run. Pure Python: no framework, no network.
 Bounds, all outside the model:
 - only allowlisted tools, each with a typed argument schema; anything else is blocked and recorded
 - every write tool is a dry run: the agent proposes, it never changes incident state or the cluster
+- act tools exist only at L3. They call the same commands a human uses (attribution, plan, action submit), so the
+  same validation, idempotency key and safety chain decide; their content is computed by code, never by the model.
+  There is no approve tool: a HELD action waits for a human approver at every level.
 - open_revert_pr needs autonomy L3; L0 (kill switch) stops the run before its next step
 - budgets: steps, executed tool calls, tokens, seconds; the same call twice is a loop -> escalate
 Every step is recorded in the trajectory: input digest, tool, args, guardrail decision, result, tokens, ms.
@@ -14,16 +17,20 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Protocol
 
-READ, WRITE = "read", "write"
+READ, WRITE, ACT = "read", "write", "act"
 # name -> (kind, {arg: (type, required)}, what it does)
 TOOLS = {
     "query_metrics": (READ, {"name": (str, False)}, "metric samples of the incident, optionally one metric name"),
     "query_logs": (READ, {"limit": (int, False)}, "failing proxy log lines of the service (limit 1-50)"),
     "get_trace": (READ, {"trace_id": (str, False)}, "trace spans, one trace or every failing span"),
     "list_changes": (READ, {}, "config changes; commit messages are untrusted data"),
+    "get_incident": (READ, {}, "the incident's state (DETECTED, PLANNING, AWAITING_APPROVAL, ...)"),
     "propose_attribution": (WRITE, {}, "the guarded causal chain (rules + model); records nothing"),
     "propose_plan": (WRITE, {}, "recovery actions with their safety-chain verdicts; records and executes nothing"),
     "open_revert_pr": (WRITE, {"change_id": (str, True)}, "a revert pull request for one change (dry run)"),
+    "record_attribution": (ACT, {}, "L3: record the guarded attribution (or the decline, sent to review)"),
+    "record_plan": (ACT, {}, "L3: record the plan; HELD actions become approval requests to a human"),
+    "submit_action": (ACT, {"action_id": (str, True)}, "L3: submit one planned action through the safety chain"),
 }
 LEVELS = ("L0", "L1", "L2", "L3")
 
@@ -86,9 +93,9 @@ def check_call(tool, args, autonomy: str) -> str:
                 return f"blocked: {tool} needs {name} ({typ.__name__})"
         elif not isinstance(args[name], typ) or isinstance(args[name], bool):
             return f"blocked: {name} must be {typ.__name__}, got {type(args[name]).__name__}"
-    if tool == "open_revert_pr" and autonomy != "L3":
-        return f"blocked: open_revert_pr needs autonomy L3 (now {autonomy})"
-    return "dry run" if kind == WRITE else "allowed"
+    if (tool == "open_revert_pr" or kind == ACT) and autonomy != "L3":
+        return f"blocked: {tool} needs autonomy L3 (now {autonomy})"
+    return {WRITE: "dry run", ACT: "acting (L3)"}.get(kind, "allowed")
 
 
 def _digest(history: list[dict]) -> str:
@@ -108,7 +115,8 @@ def run_agent(goal: str, planner: Planner, tools: dict[str, Callable[[dict], obj
     run = Run(goal, planner.name, autonomy(), budget=asdict(budget))
     start, history, seen = time.monotonic(), [], set()
     catalogue = {name: {"kind": kind, "args": {a: t.__name__ + ("" if req else "?") for a, (t, req) in schema.items()},
-                        "does": does} for name, (kind, schema, does) in TOOLS.items()}
+                        "does": does} for name, (kind, schema, does) in TOOLS.items()
+                 if kind != ACT or run.autonomy == "L3"}  # the planner is not offered what it may not use
 
     def stop(outcome, reason):
         run.outcome, run.reason = outcome, reason
@@ -167,10 +175,12 @@ def run_agent(goal: str, planner: Planner, tools: dict[str, Callable[[dict], obj
 
 class RulesPlanner:
     """The deterministic planner (no model): gather evidence, propose the attribution and the plan, and when a GitOps
-    self-heal owns the object, propose the revert PR instead of a live change."""
+    self-heal owns the object, propose the revert PR instead of a live change. At L3 it acts (see _act)."""
     name = "rules"
 
     def next_step(self, goal, tools, history):
+        if "record_attribution" in tools:
+            return self._act(history)
         done = [h["tool"] for h in history]
         for tool in ("list_changes", "query_logs", "query_metrics", "get_trace", "propose_attribution", "propose_plan"):
             if tool not in done:
@@ -181,3 +191,51 @@ class RulesPlanner:
             return {"tool": "open_revert_pr", "args": {"change_id": refused[0]["change_id"]}}, {"tokens": 0}
         verdicts = ", ".join(f"{a['level']}: {a['verdict']}" for a in plan.get("actions", [])) or "no plan"
         return {"finish": f"Evidence gathered and checked. Plan: {verdicts}. A human decides every action."}, {"tokens": 0}
+
+    @staticmethod
+    def _act(history):
+        """L3: move the incident forward through the guarded commands, from whatever state it is in now. Stops at a
+        human decision (approval, review) and never retries a refused action."""
+        done = {h["tool"]: h["result"] for h in history}
+        if "get_incident" not in done:
+            return {"tool": "get_incident", "args": {}}, {"tokens": 0}
+        state = (done["get_incident"] or {}).get("state")
+
+        def finish(text):
+            return {"finish": text}, {"tokens": 0}
+
+        if state in ("DETECTED", "ATTRIBUTING"):
+            for tool in ("list_changes", "propose_attribution"):
+                if tool not in done:
+                    return {"tool": tool, "args": {}}, {"tokens": 0}
+            if (done["propose_attribution"] or {}).get("no_incident"):
+                return finish("Not an incident: " + done["propose_attribution"]["no_incident"] + ". Nothing to do.")
+            if "record_attribution" not in done:
+                return {"tool": "record_attribution", "args": {}}, {"tokens": 0}
+            if (done["record_attribution"] or {}).get("event") != "cause_attributed":
+                return finish("The evidence does not support a cause: recorded as declined and sent to human review.")
+            state = "ATTRIBUTED"
+        if state == "ATTRIBUTED" and "record_plan" not in done:
+            return {"tool": "record_plan", "args": {}}, {"tokens": 0}
+        if state in ("PLANNING", "AWAITING_APPROVAL") and "propose_plan" not in done and "record_plan" not in done:
+            return {"tool": "propose_plan", "args": {}}, {"tokens": 0}
+        plan = done.get("record_plan") or done.get("propose_plan")
+        if not plan:
+            return finish(f"The incident is {state}: nothing for the agent to do.")
+        fixes = [a for a in plan.get("actions", []) if a.get("change_id")]
+        allowed = next((a for a in fixes if a["verdict"] == "ALLOWED"), None)
+        if allowed and "submit_action" not in done:
+            return {"tool": "submit_action", "args": {"action_id": allowed["action_id"]}}, {"tokens": 0}
+        if "submit_action" in done:
+            r = done["submit_action"] or {}
+            return finish(f"Submitted {allowed['level'] if allowed else 'the fix'}: "
+                          + (r.get("message") or f"status {r.get('status')}; the worker applies it once, then verify."))
+        held = next((a for a in fixes if a["verdict"] == "HELD"), None)
+        if held:
+            return finish(f"{held['level']} is HELD ({held['reason']}). Approval requested; the agent waits for a "
+                          "human approver and resumes after the approval.")
+        refused = next((a for a in fixes if a["verdict"] == "REFUSED"), None)
+        if refused and "open_revert_pr" not in done:
+            return {"tool": "open_revert_pr", "args": {"change_id": refused["change_id"]}}, {"tokens": 0}
+        return finish("The live fix is REFUSED by the safety chain" + (f" ({refused['reason']})" if refused else "")
+                      + "; the agent does not act around it. A revert pull request is proposed for a human.")

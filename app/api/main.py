@@ -1,6 +1,7 @@
 """FastAPI driving adapter: feature 1 "Is it really burning?" (R1), feature 2 "What broke?" (R2),
 feature 3 "Is it safe to act?" (R4 plan + safety chain, R5 idempotent execution, R6 verify and close),
 feature 11 the bounded agent (R15, R16) with its autonomy level and kill switch."""
+import json
 import os
 import re
 import sqlite3
@@ -10,7 +11,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -34,6 +35,7 @@ from app.core.ports import (ActionStore, AuditStore, Clock, EvidenceStore, Obser
 
 WEB = Path(__file__).resolve().parents[2] / "web" / "index.html"
 RUNNER = WEB.with_name("run.html")
+AGENT = "agent"  # the actor on everything the agent records; never an approver
 
 
 class ApiError(Exception):
@@ -270,12 +272,14 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         return {"scenario": sid, "title": fx.title, "records": store.ingest(fx)}
 
     @app.post("/scenarios", status_code=201)
-    def upload_scenario(data: dict):
+    def upload_scenario(data: dict, later: BackgroundTasks):
         """A compact fixture document (statement Appendix A.2), e.g. an organiser's file, becomes a new scenario."""
-        return add_scenario(data)
+        created = add_scenario(data)
+        later.add_task(autorun, created["scenario"], "new incident")
+        return created
 
     @app.post("/scenarios/generate", status_code=201)
-    def generate_scenario(form: IncidentForm):
+    def generate_scenario(form: IncidentForm, later: BackgroundTasks):
         """A new incident from counts and changes: request rows, metrics, logs, spans and controller are derived."""
         failing = form.errors + form.canary_errors + form.rate_limited + form.retried_errors
         if failing > form.total:
@@ -283,7 +287,9 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
                            "errors + canary_errors + rate_limited + retried_errors must not exceed total")
         taken = {s["id"] for s in store.scenarios()}
         sid = next(f"U{i}" for i in range(1, len(taken) + 2) if f"U{i}" not in taken)
-        return add_scenario(incident_fixture(sid, form.model_dump()))
+        created = add_scenario(incident_fixture(sid, form.model_dump()))
+        later.add_task(autorun, sid, "new incident")
+        return created
 
     @app.get("/scenarios/{scenario}/slo")
     def slo(scenario: str, service: str = "payments-api", exclusions: str | None = None):
@@ -465,10 +471,10 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         return {"events": events}
 
     @app.post("/scenarios/{scenario}/approvals", status_code=201)
-    def approve(scenario: str, body: ApprovalRequest, service: str = "payments-api"):
+    def approve(scenario: str, body: ApprovalRequest, later: BackgroundTasks, service: str = "payments-api"):
         """Releases the holds on one action. Never releases a refusal; only an approver role may approve."""
         _, _, policy, decisions = build_plan(scenario, service)
-        if body.actor not in policy.approvers:
+        if body.actor == AGENT or body.actor not in policy.approvers:  # the agent never approves, whatever the config
             raise ApiError(403, "NOT_APPROVER", f"{body.actor} may not approve actions",
                            f"approvers in app/config/safety.yaml: {', '.join(policy.approvers)}")
         d = next((d for d in decisions if d.action.id == body.action_id), None)
@@ -483,8 +489,11 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         if approval.reason == "not required":
             raise ApiError(409, "APPROVAL_NOT_NEEDED", "every guard passed for this action", "nothing to approve")
         holds = [g.reason for g in d.guards if g.status == "hold" and g.guard != "approval"]
-        return {"event": audit.append_event(f"scenario-{scenario}", "approval_granted", body.actor, {
-            "action_id": d.action.id, "title": d.action.title, "released": holds})}
+        event = audit.append_event(f"scenario-{scenario}", "approval_granted", body.actor, {
+            "action_id": d.action.id, "title": d.action.title, "released": holds})
+        if policy.autonomy_level == "L3":  # below L3 the agent cannot act, so it is not woken
+            later.add_task(autorun, scenario, f"approval granted by {body.actor}", service)
+        return {"event": event}
 
     @app.get("/scenarios/{scenario}/incident")
     def incident_view(scenario: str):
@@ -696,9 +705,9 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
                                  "message": f"<untrusted>{c.message}</untrusted>"} for c in changes]}
 
         def propose_attribution(a):
-            _, chain, _, reasoning = build_chain(scenario, service)
+            slo, chain, _, reasoning = build_chain(scenario, service)
             c = chain.cause
-            return {"confidence": chain.confidence, "missing": chain.missing,
+            return {"no_incident": slo["no_incident"], "confidence": chain.confidence, "missing": chain.missing,
                     "cause": {"change_id": c.id, "commit": c.commit, "object": f"{c.kind}/{c.target}", "field": c.field,
                               "old": c.old, "new": c.new} if c else None,
                     "ruled_out": [r.id for r in chain.ruled_out], "model": reasoning.get("outcome")}
@@ -717,20 +726,63 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
                                               f"{c.commit}: {c.kind}/{c.target} {c.field} {c.new} -> {c.old}",
                     "note": "the revert-PR saga (Feature 5) is not built: nothing was opened"}
 
-        return {"query_metrics": query_metrics, "query_logs": query_logs, "get_trace": get_trace,
-                "list_changes": list_changes, "propose_attribution": propose_attribution,
-                "propose_plan": propose_plan_, "open_revert_pr": open_revert_pr}
+        # L3 act tools: the same commands a human calls, as actor "agent", so every check a human meets applies.
+        def guarded(command, *args):
+            try:
+                r = command(*args)
+            except ApiError as e:  # a refusal is a result the agent must respect, never an error to retry around
+                return {"refused": True, **e.body}
+            return json.loads(r.body) if isinstance(r, JSONResponse) else r
 
-    @app.post("/scenarios/{scenario}/agent-runs", status_code=201)
-    def agent_run(scenario: str, body: AgentRequest, service: str = "payments-api"):
-        """Runs the bounded agent once and records its whole trajectory as one agent_run event. The run changes no
-        incident state and no cluster object: a human acts on what it found."""
+        def get_incident(a):
+            return incident_view(scenario)
+
+        def record_attribution_(a):
+            r = guarded(record_attribution, scenario, EvaluationRequest(actor=AGENT), service)
+            return r if r.get("refused") else {"event": r["event"]["event_type"], "seq": r["event"]["seq"],
+                                               "confidence": r["chain"]["confidence"]}
+
+        def record_plan_(a):
+            r = guarded(record_plan, scenario, EvaluationRequest(actor=AGENT), service)
+            return r if r.get("refused") else {"events": [e["event_type"] for e in r["events"]], **propose_plan_(a)}
+
+        def submit_action(a):
+            # one key per incident and action: a second agent run replays the first result, it never executes twice
+            r = guarded(submit, scenario, ActionRequest(actor=AGENT, action_id=a["action_id"],
+                                                        idempotency_key=f"agent-{scenario}-{a['action_id']}"), service)
+            return r if r.get("refused") else {"status": r["status"], "replayed": r["replayed"],
+                                               "seq": r["submitted"]["seq"]}
+
+        return {"query_metrics": query_metrics, "query_logs": query_logs, "get_trace": get_trace,
+                "list_changes": list_changes, "get_incident": get_incident, "propose_attribution": propose_attribution,
+                "propose_plan": propose_plan_, "open_revert_pr": open_revert_pr,
+                "record_attribution": record_attribution_, "record_plan": record_plan_, "submit_action": submit_action}
+
+    def start_agent(scenario: str, service: str, planner, actor: str, trigger: str) -> dict:
         slo = compute(scenario, service)  # 404 for an unknown scenario or service
-        planner = reasoner if body.planner == "model" and reasoner else RulesPlanner()
         goal = (f"Scenario {scenario}: is {service} really burning, what broke, and what is safe to do? "
                 + ("Indicator: " + slo["no_incident"] if slo["no_incident"] else "An indicator crossed its threshold."))
         run = run_agent(goal, planner, agent_tools(scenario, service), lambda: autonomy()["level"])
-        return {"event": audit.append_event(f"scenario-{scenario}", "agent_run", body.actor, asdict(run))}
+        return audit.append_event(f"scenario-{scenario}", "agent_run", actor, {"trigger": trigger, **asdict(run)})
+
+    def autorun(scenario: str, trigger: str, service: str = "payments-api"):
+        """Feature 11: the agent starts by itself on a new incident and after an approval (agent_autorun in
+        app/config/safety.yaml). It runs after the response is sent; a failure is recorded, never raised."""
+        try:
+            mode = load_safety(safety_config).agent_autorun
+            if mode != "off":
+                start_agent(scenario, service, reasoner if mode == "model" and reasoner else RulesPlanner(),
+                            AGENT, trigger)
+        except Exception as e:  # noqa: BLE001 - the incident must not fail because the agent did
+            audit.append_event(f"scenario-{scenario}", "agent_failed", AGENT,
+                               {"trigger": trigger, "error": f"{type(e).__name__}: {str(e)[:200]}"})
+
+    @app.post("/scenarios/{scenario}/agent-runs", status_code=201)
+    def agent_run(scenario: str, body: AgentRequest, service: str = "payments-api"):
+        """Runs the bounded agent once and records its whole trajectory as one agent_run event. Below L3 it changes
+        no incident state and no cluster object. At L3 it acts only through the guarded commands; it never approves."""
+        planner = reasoner if body.planner == "model" and reasoner else RulesPlanner()
+        return {"event": start_agent(scenario, service, planner, body.actor, f"started by {body.actor}")}
 
     @app.get("/scenarios/{scenario}/agent-runs")
     def agent_runs(scenario: str):

@@ -134,3 +134,4 @@ class SafetyPolicy:
     ladder: tuple[str, ...]  # recovery ladder, least to most invasive
     approvers: tuple[str, ...]  # roles that may approve a held action
     max_verify_attempts: int = 2  # failed recoveries before the incident escalates instead of retrying
+    agent_autorun: str = "off"  # off | rules | model: start the agent on a new incident and after an approval
