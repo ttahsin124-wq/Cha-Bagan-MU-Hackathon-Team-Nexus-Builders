@@ -79,6 +79,8 @@
   <label class="role">Acting as <select id="role">
     <option>sre-demo</option><option>platform-demo</option><option>payments-owner</option><option>em-demo</option></select></label>
   <span id="ai-badge" class="cls" style="display:none"></span>
+  <span id="autonomy" class="cls ok" title="autonomy level in force"></span>
+  <button id="kill" class="primary" style="background:var(--burn);padding:6px 12px">Kill switch</button>
   <nav id="tabs" aria-label="Scenario"></nav>
 </header>
 <main id="main"><section><p class="sub">Loading…</p></section></main>
@@ -315,6 +317,7 @@ function incidentCard(inc) {
 }
 
 function noteText(e) {
+  if (e.event_type === "agent_run") return `${e.note.outcome}: ${e.note.reason} · ${e.note.steps.length} steps · planner ${e.note.planner}`;
   if (e.event_type === "plan_proposed") return e.note.actions.map(a => `${a.level}: ${a.verdict}`).join(" · ");
   if (e.event_type === "approval_requested") return `${e.note.title}: ${e.note.reasons.join("; ")}`;
   if (e.event_type === "action_refused") return `${e.note.title}: ${e.note.guard}: ${e.note.reason}`;
@@ -387,6 +390,14 @@ function render(d, chain, plan, inc) {
   ${chainCard(chain)}
   ${planCard(plan)}
   ${incidentCard(inc)}
+  <section aria-live="polite">
+    <h2>Bounded agent · investigates with allowlisted tools, proposes only</h2>
+    <p class="sub">The agent picks tools one at a time. Code checks every call (allowlist, argument types, autonomy, budget, loops) before it runs.
+      Writes are dry runs: the agent never approves, executes or changes the incident. Budget: 8 steps, 8 tool calls, 30k tokens, 90 s.</p>
+    <div class="row" style="margin-top:10px"><button class="primary" id="agent-model">Run agent (AI planner)</button>
+      <button class="link" id="agent-rules">Run with the rules planner (no model, instant)</button><span class="sub" id="agent-msg"></span></div>
+    <div id="agent-run"></div>
+  </section>
   <section>
     <h2>History</h2>
     <div class="row"><button class="primary" id="record">Record this evaluation</button><span class="sub">as sre-demo · writes an <code>indicator_computed</code> event</span></div>
@@ -429,6 +440,17 @@ function render(d, chain, plan, inc) {
     const b = document.getElementById(id);
     if (b) b.onclick = async () => show(await post(`/scenarios/${current}/${url}`, { actor: role(), ...body }));
   }
+  for (const [id, planner] of [["agent-model", "model"], ["agent-rules", "rules"]]) {
+    document.getElementById(id).onclick = async () => {
+      const msg = document.getElementById("agent-msg");
+      msg.textContent = planner === "model" ? "running: the model is asked once per step, this can take a minute…" : "running…";
+      document.querySelectorAll("#agent-model, #agent-rules").forEach(b => b.disabled = true);
+      const r = await post(`/scenarios/${current}/agent-runs`, { actor: role(), planner });
+      msg.textContent = r.ok ? "" : (await r.json()).message || "failed";
+      document.querySelectorAll("#agent-model, #agent-rules").forEach(b => b.disabled = false);
+      await loadAgent();
+    };
+  }
   const attr = document.getElementById("attribute");  // absent when there is no incident
   if (attr) attr.onclick = async () => {
     await api("POST", `/scenarios/${current}/attributions`, { actor: "sre-demo" });
@@ -441,6 +463,42 @@ function render(d, chain, plan, inc) {
   const reset = document.getElementById("reset");
   if (reset) reset.onclick = () => { delete chosen[current]; refresh(); };
 }
+
+const OUTCOME = { finished: "ok", escalated: "warn", stopped: "bad" };
+async function loadAgent() {
+  const el = document.getElementById("agent-run");
+  if (!el) return;
+  const runs = await (await fetch(`/scenarios/${current}/agent-runs`)).json();
+  const e = runs[runs.length - 1];
+  if (!e) { el.innerHTML = `<p class="note">No agent run yet for this scenario.</p>`; return; }
+  const r = e.note, g = s => s.startsWith("blocked") ? "g-refuse" : s === "dry run" ? "g-hold" : "g-pass";
+  const rows = r.steps.map(s => `<tr><td>${s.n}</td><td><code>${esc(s.tool ?? "finish")}</code>${Object.keys(s.args).length ? `<br><code class="sub">${esc(JSON.stringify(s.args))}</code>` : ""}</td>
+    <td class="${g(s.guardrail)}">${esc(s.guardrail)}</td>
+    <td>${s.result == null ? "—" : `<details><summary class="sub">result</summary><pre>${esc(JSON.stringify(s.result, null, 2).slice(0, 3000))}</pre></details>`}</td>
+    <td class="num">${n(s.tokens)}</td><td class="num">${n(s.ms)} ms</td><td><code class="sub">${esc(s.input_digest)}</code></td></tr>`).join("");
+  el.innerHTML = `<p class="answer" style="font-size:17px;margin-top:12px"><span class="cls ${OUTCOME[r.outcome] || "warn"}">${esc(r.outcome.toUpperCase())}</span>
+      ${esc(r.reason)}</p>
+    ${r.summary ? `<p><b>Agent's summary:</b> ${esc(r.summary)}</p>` : ""}
+    <p class="sub">planner <code>${esc(r.planner)}</code> · autonomy ${esc(r.autonomy)} · ${r.steps.length}/${r.budget.max_steps} steps ·
+      ${r.tool_calls}/${r.budget.max_tool_calls} tool calls · ${n(r.tokens)}/${n(r.budget.max_tokens)} tokens · ${r.seconds} s · run by ${esc(e.actor)} at ${bst(e.timestamp)} · ${runs.length} run(s) recorded</p>
+    <table style="margin-top:8px"><thead><tr><th>#</th><th>Tool</th><th>Guardrail</th><th>Result</th><th class="num">Tokens</th><th class="num">Time</th><th>Input digest</th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="7" class="sub">No step was taken.</td></tr>`}</tbody></table>`;
+}
+
+async function loadAutonomy() {
+  const a = await (await fetch("/autonomy")).json(), badge = document.getElementById("autonomy"), kill = document.getElementById("kill");
+  badge.className = `cls ${a.level === "L0" ? "bad" : a.level === "L1" ? "warn" : "ok"}`;
+  badge.textContent = `Autonomy ${a.level}${a.level === "L0" ? " · KILL SWITCH ON" : ""}`;
+  badge.title = a.source === "config" ? "from app/config/safety.yaml" : `set by ${a.by} at ${bst(a.at)}: ${a.reason}`;
+  kill.textContent = a.level === "L0" ? "Restore autonomy L2" : "Kill switch";
+  kill.dataset.to = a.level === "L0" ? "L2" : "L0";
+}
+document.getElementById("kill").onclick = async () => {
+  const to = document.getElementById("kill").dataset.to || "L0";
+  const r = await api("POST", "/autonomy", { actor: role(), level: to, reason: to === "L0" ? "kill switch pressed in the console" : "restored in the console" });
+  if (!r.ok) alert((await r.json()).message + " (switch role to platform-demo or em-demo to raise it)");
+  last = ""; await loadAutonomy(); refresh();
+};
 
 async function loadHistory() {
   const rows = await (await fetch(`/history/scenario-${current}`)).json();
@@ -464,6 +522,8 @@ async function refresh(focusRule) {
       if (focusRule) document.querySelector(`input[data-rule="${focusRule}"]`)?.focus();
     }
     await loadHistory();
+    await loadAgent();
+    await loadAutonomy();
     const ai = await (await fetch("/reasoning")).json(), badge = document.getElementById("ai-badge");
     badge.style.display = "";
     badge.className = `cls ${ai.degraded ? "bad" : ai.adapter === "rules" ? "warn" : "ok"}`;

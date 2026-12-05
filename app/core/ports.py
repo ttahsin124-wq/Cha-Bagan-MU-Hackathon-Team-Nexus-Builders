@@ -56,4 +56,7 @@ class Reasoner(Protocol):
 
     def propose_attribution(self, service: str, bundle: dict) -> tuple[dict, dict]: ...
 
+    def next_step(self, goal: str, tools: dict, history: list[dict]) -> tuple[dict, dict]:
+        """The bounded agent's next tool call (app/core/agent/loop.py checks it before anything runs)."""
+
     def status(self) -> dict: ...

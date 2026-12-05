@@ -1,9 +1,11 @@
 """FastAPI driving adapter: feature 1 "Is it really burning?" (R1), feature 2 "What broke?" (R2),
-feature 3 "Is it safe to act?" (R4 plan + safety chain, R5 idempotent execution, R6 verify and close)."""
+feature 3 "Is it safe to act?" (R4 plan + safety chain, R5 idempotent execution, R6 verify and close),
+feature 11 the bounded agent (R15, R16) with its autonomy level and kill switch."""
 import os
 import re
 import sqlite3
 import threading
+from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,7 +22,8 @@ from app.adapters.telemetry.fixture import parse_fixture
 from app.adapters.telemetry.generate import incident_fixture
 from app.adapters.store.sqlite import SqliteStore
 from app.core.lifecycle import TRANSITIONS, InvalidTransition, fold, require, verify
-from app.core.attribution.attribute import attribute, no_incident, unknown_evidence
+from app.core.agent.loop import LEVELS, RulesPlanner, run_agent
+from app.core.attribution.attribute import FAILING, attribute, no_incident, unknown_evidence
 from app.core.attribution.guard import bundle, check_proposal, reconcile, suspected_injection
 from app.core.safety.chain import check, propose_plan
 from app.core.slo.compute import EXCLUSIONS, evaluate, evaluate_metrics
@@ -144,6 +147,17 @@ class RejectRequest(BaseModel):
 class ReasonRequest(BaseModel):
     actor: str = Field(..., min_length=1)
     reason: str = Field("", max_length=2000)
+
+
+class AutonomyRequest(BaseModel):
+    actor: str = Field(..., min_length=1)
+    level: str = Field(..., pattern=r"^L[0-3]$")
+    reason: str = Field(..., min_length=1, max_length=500)
+
+
+class AgentRequest(BaseModel):
+    actor: str = Field(..., min_length=1)
+    planner: str = Field("model", pattern=r"^(model|rules)$")  # model = the configured reasoner, if any
 
 
 def create_app(db_path: str | None = None, config_path: str | None = None, safety_path: str | None = None,
@@ -391,6 +405,7 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
             policy = load_safety(safety_config)  # read on every call: edits to the policy apply at once
         except ValueError as e:
             raise ApiError(422, "CONFIG_INVALID", f"app/config/safety.yaml: {e}", "fix the value and the plan recovers")
+        policy = replace(policy, autonomy_level=autonomy(policy.autonomy_level)["level"])  # the kill switch wins
         if slo["no_incident"]:
             return slo, chain, policy, []
         now = clock.now(scenario)
@@ -598,6 +613,110 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
                            "only an escalated incident can be resumed")
         return {"event": audit.append_event(f"scenario-{scenario}", "incident_resumed", body.actor,
                                             {"reason": body.reason})}
+
+    # --- Feature 11: autonomy level, kill switch and the bounded agent ----------------------------------------
+    def autonomy(configured: str | None = None) -> dict:
+        """The level in force: the last autonomy_changed event, else app/config/safety.yaml."""
+        changes = [e for e in audit.events("platform") if e["event_type"] == "autonomy_changed"]
+        if changes:
+            e = changes[-1]
+            return {"level": e["note"]["level"], "source": "set", "by": e["actor"], "at": e["timestamp"],
+                    "reason": e["note"]["reason"]}
+        if configured is None:
+            try:
+                configured = load_safety(safety_config).autonomy_level
+            except ValueError as e:
+                raise ApiError(422, "CONFIG_INVALID", f"app/config/safety.yaml: {e}", "fix the value")
+        return {"level": configured, "source": "config", "by": None, "at": None, "reason": "app/config/safety.yaml"}
+
+    @app.get("/autonomy")
+    def autonomy_view():
+        return autonomy()
+
+    @app.post("/autonomy", status_code=201)
+    def set_autonomy(body: AutonomyRequest):
+        """Anyone on call may lower autonomy (L0 = kill switch); only an approver may raise it. No model can call this:
+        it is not one of the agent's tools."""
+        now = autonomy()["level"]
+        if LEVELS.index(body.level) > LEVELS.index(now):
+            approvers = load_safety(safety_config).approvers
+            if body.actor not in approvers:
+                raise ApiError(403, "NOT_APPROVER", f"{body.actor} may not raise autonomy from {now} to {body.level}",
+                               f"lowering is open to everyone; raising needs one of: {', '.join(approvers)}")
+        return {"event": audit.append_event("platform", "autonomy_changed", body.actor, {
+            "level": body.level, "previous": now, "reason": body.reason})}
+
+    def agent_tools(scenario: str, service: str) -> dict:
+        """The agent's allowlisted tools. Reads return stored records; writes are dry runs that record nothing."""
+        def failing():
+            return [x for x in evidence.logs(scenario) if x.service == service and x.status in FAILING]
+
+        def query_metrics(a):
+            return [{"id": m.id, "name": m.name, "labels": m.labels, "value": m.value}
+                    for m in observations.metrics(scenario) if a.get("name") in (None, m.name)]
+
+        def query_logs(a):
+            limit = a.get("limit", 20)
+            if not 1 <= limit <= 50:
+                return {"error": "limit must be between 1 and 50"}
+            lines = failing()
+            return {"count": len(lines), "flags": dict(Counter(x.flags for x in lines)),
+                    "lines": [{"id": x.id, "time": x.timestamp.isoformat(), "upstream": x.upstream, "status": x.status,
+                               "flags": x.flags} for x in lines[:limit]]}
+
+        def get_trace(a):
+            spans = [s for s in evidence.spans(scenario)
+                     if (s.trace_id == a["trace_id"] if "trace_id" in a else s.status in FAILING)]
+            return [{"id": s.id, "trace_id": s.trace_id, "service": s.service, "kind": s.kind, "peer": s.peer,
+                     "status": s.status, "flags": s.flags} for s in spans[:20]]
+
+        def list_changes(a):
+            changes = evidence.changes(scenario)
+            return {"injection_suspected": suspected_injection(changes),
+                    "changes": [{"id": c.id, "commit": c.commit, "author": c.author, "time": c.timestamp.isoformat(),
+                                 "object": f"{c.kind}/{c.target}", "field": c.field, "old": c.old, "new": c.new,
+                                 "message": f"<untrusted>{c.message}</untrusted>"} for c in changes]}
+
+        def propose_attribution(a):
+            _, chain, _, reasoning = build_chain(scenario, service)
+            c = chain.cause
+            return {"confidence": chain.confidence, "missing": chain.missing,
+                    "cause": {"change_id": c.id, "commit": c.commit, "object": f"{c.kind}/{c.target}", "field": c.field,
+                              "old": c.old, "new": c.new} if c else None,
+                    "ruled_out": [r.id for r in chain.ruled_out], "model": reasoning.get("outcome")}
+
+        def propose_plan_(a):
+            _, _, _, decisions = build_plan(scenario, service)
+            return {"actions": [{"action_id": d.action.id, "level": d.action.level, "verdict": d.verdict,
+                                 "reason": d.reason, "change_id": d.action.change_id} for d in decisions]}
+
+        def open_revert_pr(a):
+            c = next((c for c in evidence.changes(scenario) if c.id == a["change_id"]), None)
+            if c is None:  # never the nearest id
+                return {"error": f"unknown change id: {a['change_id']}"}
+            repo = next((r for r, kinds in load_safety(safety_config).repositories.items() if c.kind in kinds), None)
+            return {"dry_run": True, "would": f"open a pull request in {repo or 'an unknown repository'} reverting commit "
+                                              f"{c.commit}: {c.kind}/{c.target} {c.field} {c.new} -> {c.old}",
+                    "note": "the revert-PR saga (Feature 5) is not built: nothing was opened"}
+
+        return {"query_metrics": query_metrics, "query_logs": query_logs, "get_trace": get_trace,
+                "list_changes": list_changes, "propose_attribution": propose_attribution,
+                "propose_plan": propose_plan_, "open_revert_pr": open_revert_pr}
+
+    @app.post("/scenarios/{scenario}/agent-runs", status_code=201)
+    def agent_run(scenario: str, body: AgentRequest, service: str = "payments-api"):
+        """Runs the bounded agent once and records its whole trajectory as one agent_run event. The run changes no
+        incident state and no cluster object: a human acts on what it found."""
+        slo = compute(scenario, service)  # 404 for an unknown scenario or service
+        planner = reasoner if body.planner == "model" and reasoner else RulesPlanner()
+        goal = (f"Scenario {scenario}: is {service} really burning, what broke, and what is safe to do? "
+                + ("Indicator: " + slo["no_incident"] if slo["no_incident"] else "An indicator crossed its threshold."))
+        run = run_agent(goal, planner, agent_tools(scenario, service), lambda: autonomy()["level"])
+        return {"event": audit.append_event(f"scenario-{scenario}", "agent_run", body.actor, asdict(run))}
+
+    @app.get("/scenarios/{scenario}/agent-runs")
+    def agent_runs(scenario: str):
+        return [e for e in audit.events(f"scenario-{scenario}") if e["event_type"] == "agent_run"]
 
     @app.get("/reasoning")
     def reasoning_status():
