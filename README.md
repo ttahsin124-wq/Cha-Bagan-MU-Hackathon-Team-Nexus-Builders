@@ -75,11 +75,11 @@ The signature features alone do not satisfy the statement; together, all 13 cove
 | 4 | Cost of waiting vs cost of acting | Budget lost per minute of waiting, against the risk of acting now | ⏳ planned |
 | 5 | GitOps conflict prediction and safe revert | Predicts that GitOps would undo a direct fix; fixes through a revert pull request instead | ⏳ planned |
 | 6 | Targeted human question and memory | One precise question to the right owner; the answer is remembered | ⏳ planned |
-| 7 | Prompt-injection and untrusted-data shield | External text is data, never instructions; attacks are flagged | ⏳ planned |
+| 7 | Prompt-injection and untrusted-data shield | External text is data, never instructions; attacks are flagged | ✅ partly: commit messages wrapped as untrusted and flagged, with or without the model |
 | 8 | Blast radius and severity | Who and what is affected, internal vs user-visible errors, retry amplification, SEV level | ⏳ planned |
 | 9 | Safe, idempotent execution with audit | Approved actions run once, replays are recorded, everything is audited | ✅ implemented (simulated cluster) |
 | 10 | Verify, close, escalate | "Cause removed" and "symptom resolved" checked separately; human closure; escalate, never loop | ✅ implemented |
-| 11 | Bounded agent with autonomy levels | Agent acts only through allowed tools, within budgets; kill switch; autonomy L0–L3 | ⏳ planned |
+| 11 | Bounded agent with autonomy levels | Agent acts only through allowed tools, within budgets; kill switch; autonomy L0–L3 | ✅ implemented (writes are dry runs) |
 | 12 | Stays up when things break | Two API instances behind nginx, a separate worker, read-only degraded mode | ⏳ planned |
 | 13 | Telemetry pipeline, self-monitoring and learning | OpenTelemetry ingest, 72-hour SLO evaluation, own alerts, calibration, post-incident review | ⏳ planned |
 
@@ -212,7 +212,7 @@ The problem statement sets **no accuracy target** (Section 13, "Explicit non-tar
 | **Deterministic code for every number and decision.** The same input always gives the same answer, so the SLI, burn rate and budget are exact, not "99%". Severity and safety decisions will follow the same rule. | ✅ features 1, 2, 3, 9, 10 · ⏳ F8 severity and later features |
 | **The numbers match the statement.** Scenario A gives 14.2% and 142×; B gives 0.70% users vs 14.20% dashboard, with 4,080 canary requests removed; C removes 9,000 sheds; D charges 4%, not the 11.1% of all attempts. | ✅ checked by tests and on the running API |
 | **Two independent paths must agree.** Request rows and metric counters are computed separately and compared on screen. | ✅ scenarios A–D, P |
-| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, Q (injection flag) and R (faulty model) (134 tests) · ⏳ E, I–O |
+| **Tests per scenario.** Each scenario has a test that must pass before merging. | ✅ A–D, F, G, H, P, Q (injection flag) and R (faulty model) (151 tests) · ⏳ E, I–O |
 | **Tests run automatically on every push** (GitHub Actions, `.github/workflows/tests.yml`). | ✅ configured |
 | **No hard-coding.** No scenario ID, record ID or result number appears in `app/core/`. The core tests build their own request sets instead of reading the fixtures. | ✅ |
 | **Regenerate data with a different seed** to prove nothing is memorised: a new seed reshuffles which rows fail, and every result stays the same. | ✅ `python -m tools.make_fixtures <dir> <seed>`, tested |
@@ -229,7 +229,7 @@ Priority if time runs short: **F1 → F2 → F3 → F8 → F9 → F10 → F5 →
 | 1 · ~H4 · Is it burning? ✅ | F1 ✅ SLI, exclusions, burn ladder, store, API, rule-toggle endpoint | ✅ Architecture test, scenario A–D tests, CI | ✅ F1 card, rule toggles, README |
 | 2 · ~H8 · What broke? ✅ | F8 blast radius and severity ⏳; failure-mode classifier ✅ | F2 causal chain ✅ (rules + LLM with guardrails ✅), decline path ✅; F7 input wrapping and injection flag ✅ | Evidence drawer with clickable chain links; severity badge |
 | 3 · ~H12 · Safe to act? Tag `v0.1` | F3 safety chain ✅; F9 idempotent actions + outbox + worker ✅; F10 verify and close ✅; F4 calculator ⏳ | F5 conflict prediction ⏳; scenario F, G, H tests ✅, E ⏳ | Refusal card, approve button, cost-of-waiting line, history |
-| 4 · ~H16 · Bounded agent | F12 nginx + two API instances, degraded mode | F11 agent loop, budgets, kill switch, faulty model; F7 injection flagging; F6 question | Autonomy switcher, kill switch, trajectory replay, question card |
+| 4 · ~H16 · Bounded agent ✅ (F11) | F12 nginx + two API instances, degraded mode | F11 agent loop, budgets, kill switch, faulty model; F7 injection flagging; F6 question | Autonomy switcher, kill switch, trajectory replay, question card |
 | 5 · ~H20 · Production depth | F13 self-telemetry and 3 alerts | F5 revert-PR saga; F6 memory reuse; F13 calibration | Post-incident review view, deck, 3-minute demo |
 
 ## 7. Build status
@@ -240,7 +240,9 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 |---|---|---|
 | F1 Real user impact | ✅ implemented | `tests/test_feature1.py`, `tests/test_observe.py` |
 | F2 Causal chain | ✅ implemented: rules, plus an LLM (NVIDIA NIM) whose answer is used only after the guardrails pass and the rules agree | `tests/test_feature2.py` (A, C, P, decline path), `tests/test_reasoning.py` |
-| F11 Reasoning adapters (first part) | ✅ `llm` / `rules` / `fault` adapters, circuit breaker (3 failures → rules only), "degraded" badge · agent loop, budgets, kill switch ⏳ | `tests/test_reasoning.py` (guardrails, breaker, scenario R) |
+| F11 Reasoning adapters | ✅ `llm` / `rules` / `fault` adapters, circuit breaker (3 failures → rules only), "degraded" badge | `tests/test_reasoning.py` (guardrails, breaker, scenario R) |
+| F11 Bounded agent | ✅ 7 allowlisted typed tools, writes are dry runs, budgets (8 steps, 8 tool calls, 30k tokens, 90 s), loop → escalate, kill switch (L0) checked before every step, `open_revert_pr` only at L3, trajectory recorded; planner = model, rules or faulty model | `tests/test_agent.py` |
+| Incident runner | ✅ `/run`: send an incident (one-click presets, form or JSON) and watch the 7 stages decide one by one, with every API call shown | checked in a browser |
 | F7 Untrusted input | ✅ commit messages wrapped as `<untrusted>`, instruction-like text flagged and never followed (scenario Q) | `tests/test_reasoning.py` |
 | User input | ✅ a new incident from the console form or an uploaded fixture file runs the whole chain; an AI sandbox tests the model on evidence you write | `tests/test_new_incident.py`, `tests/test_reasoning.py` |
 | F3 Safety chain + approvals | ✅ implemented | `tests/test_feature3.py` (F held, G refused, guard order) |
@@ -248,7 +250,7 @@ Every claim is labelled **implemented**, **simulated** or **planned** (Section 1
 | F10 Verify, close, escalate | ✅ implemented, after-fix telemetry **simulated** | `tests/test_lifecycle.py` (A closed, H escalated, reopen) |
 | F4–F6, F8, F12, F13 | ⏳ planned | |
 
-**134 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
+**151 automated tests** run on every push by GitHub Actions, including an architecture test that fails the build if the domain core imports a framework.
 
 ### Feature 1 in detail
 
@@ -275,7 +277,7 @@ python -m venv .venv
 pip install -r requirements.txt            # pinned versions the tests passed with
 
 python -m tools.replay                      # generate and load fixtures (safe to run twice)
-python -m uvicorn app.api.main:app --port 8000  # open http://127.0.0.1:8000
+python -m uvicorn app.api.main:app --port 8000  # console http://127.0.0.1:8000 · incident runner http://127.0.0.1:8000/run
 python -m app.worker                        # second terminal: runs submitted actions from the outbox
 python -m pytest -q                         # run the tests
 ```
@@ -331,6 +333,20 @@ Every step has a button in the console (Approve, Execute, Send again with the sa
 5. `POST /scenarios/F/closure` → **409 `NOT_VERIFIED`**. `POST /scenarios/F/verifications` → cause removed, symptom resolved. Closure now succeeds and records the budget consumed.
 6. Scenario H: the same flow fails verification twice and ends **ESCALATED** with an evidence bundle. `GET /history/scenario-H` shows every step.
 
+### 60-second demo with the incident runner (`/run`)
+
+Open `http://127.0.0.1:8000/run` (worker running). Each button on the left sends a new incident and says what the platform **should** do; the right side runs the real API stage by stage: received → is it burning? → what broke? → is it safe to act? → execute once → did it recover? → a human closes it. Choose "Step by step" to press **Next** between stages.
+
+| Preset | What happens |
+|---|---|
+| Pool overflow after a config change | Cause found, rollback allowed, executed once (a repeat is REPLAYED), recovered, closed by a human |
+| Dashboard red, users fine | NOT BURNING: canary and 429 sheds are excluded, nothing is done |
+| A human changed it 10 min ago | HELD; sre-demo cannot approve (403), platform-demo can, then it runs to the end |
+| GitOps self-heal owns the object | REFUSED by the self-heal owner guard |
+| Emergency change / metric missing / prompt injection / timeout 504 / rollback does not help | HELD / INSUFFICIENT (no guess) / flagged and ignored / timeout blamed / ESCALATED after two failed recoveries |
+
+Below the stages, **Run agent** lets the bounded agent investigate the same incident; the header has the **Kill switch**.
+
 ### 60-second demo of the AI and your own input
 
 1. **AI on a scenario:** open A. Above "What broke?", the AI box shows **ACCEPTED: AGREES WITH THE RULES** with the model, time and tokens; open "the model's raw answer" to see its JSON. It ruled out the near-miss name (`fx-rates-cache`) and the newest commit (wrong mechanism).
@@ -358,7 +374,7 @@ flowchart LR
     SAFE["Safety chain, 8 guards ✅"]
     LIFE["Lifecycle state machine ✅"]
     SAGA["Remediation saga ⏳"]
-    AGENT["Model guardrails ✅ · agent loop ⏳"]
+    AGENT["Model guardrails ✅ · bounded agent loop ✅"]
     EVT["Event model, audit ✅"]
   end
   subgraph Driven["Driven ports and their adapters"]
@@ -473,6 +489,11 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `POST` | `/scenarios/{id}/closure` | F10: body `{actor, reason}`. Only after a recorded verification: writes `incident_closed` with recovery and budget consumed. Otherwise `409 NOT_VERIFIED`, recorded as `closure_refused` |
 | `POST` | `/scenarios/{id}/reopen` | F10: body `{actor, reason}` (reason required). RESOLVED → ATTRIBUTING; the earlier closure stays in history |
 | `POST` | `/scenarios/{id}/resume` | F10: a human takes back an ESCALATED incident → PLANNING |
+| `GET` | `/autonomy` | Autonomy level in force: `{level, source: config or set, by, at, reason}` |
+| `POST` | `/autonomy` | `{actor, level: L0-L3, reason}`. Anyone may lower it (L0 = kill switch); only an approver may raise it (`403 NOT_APPROVER`). Not an agent tool |
+| `POST` | `/scenarios/{id}/agent-runs` | Run the bounded agent once: `{actor, planner: model or rules}`. Records the whole trajectory as one `agent_run` event; changes no incident state |
+| `GET` | `/scenarios/{id}/agent-runs` | Every recorded agent run with its steps |
+| `GET` | `/run` | The incident runner page |
 | `GET` | `/reasoning` | Which reasoning adapter runs and its circuit breaker: `{adapter, model, breaker_open, consecutive_failures, degraded}`. Never contains the key |
 | `GET` | `/scenarios/{id}/reasoning-input` | Exactly the evidence the model is shown for this scenario |
 | `POST` | `/reasoning/try` | AI sandbox: body `{service, failing_logs, metrics, spans, changes}` (same shape). Returns the model's answer, the guardrail outcome, the rules answer and the final output. Limits: 200 logs, 100 metrics, 100 spans, 50 changes; unique ids. Stores nothing |
@@ -532,8 +553,6 @@ The frontend and backend agree on these shapes. Everything is JSON, all times ar
 | `POST` | `/incidents/{id}/plans` | Build a recovery-ladder plan with the safety-chain result and cost of waiting |
 | `POST` | `/incidents/{id}/approvals` | Approve, reject or escalate |
 | `POST` | `/incidents/{id}/questions/{qid}/answer` | Owner answers a clarification question (F6) |
-| `POST` | `/agent/kill-switch` | Drop every incident to autonomy L0 (F11) |
-| `GET` | `/incidents/{id}/trajectory` | Agent steps for replay (F11) |
 | `GET` | `/revisions` | Config revisions with author and message |
 
 ## 13. Team roles
@@ -562,7 +581,8 @@ app/
     attribution/ attribute.py (causal chain, evidence, decline path), guard.py (checks a model's answer)
     safety/      chain.py (recovery ladder + 8-guard safety chain)
     lifecycle.py state machine folded from events, verify()
-                 planned: blast/, saga.py, agent/
+    agent/       loop.py (bounded agent: allowlist, schema, budgets, loop, kill switch, trajectory)
+                 planned: blast/, saga.py
   adapters/      config.py (+ .env loader), clock.py, store/sqlite.py (events, actions, outbox)
     telemetry/   fixture.py (compact format), generate.py (an incident from the console form)
     reasoning/   llm.py (NVIDIA NIM + circuit breaker), fault.py (scenario R); rules = no model
@@ -571,7 +591,7 @@ app/
   api/           main.py (FastAPI, IncidentCommand driving adapter)
   config/        slo.yaml, safety.yaml
   worker/        runner.py, __main__.py (outbox consumer; agent runner planned)
-web/             index.html (operator console)
+web/             index.html (operator console), run.html (incident runner)
 tools/           make_fixtures.py, replay.py (fixtures -> store)
 fixtures/        synthetic/ (generated)
 tests/           unit, feature and architecture tests
@@ -584,7 +604,8 @@ docs/            problem-statement.md, spec-decisions.md, adr/0001, samples/ (an
 
 ## 15. Known limitations
 
-- **AI is one step, not an agent yet:** the model proposes the cause only. The bounded agent (tool loop, budgets, kill switch, trajectory) is next. Model answers vary between runs on hard cases (section 10).
+- **The agent only proposes:** every write tool is a dry run; `open_revert_pr` describes the PR it would open (the revert-PR saga, F5, is not built). An AI-planned run takes 20-60 s. Model answers vary between runs on hard cases (section 10).
+- **The model needs an alternative to rule out:** with a single change it rightly answers "correlated", never "supported". The runner presets include a decoy change for this reason.
 - **Model answers are cached per server process:** restart the server to ask the model again.
 - **New incidents are permanent:** history is append-only, so a created or uploaded incident cannot be deleted; use a separate `DB_PATH` for practice.
 - **Form incidents:** one 5-minute window ending when you press Create, one service (`payments-api`, the only one with an objective in `slo.yaml`).
