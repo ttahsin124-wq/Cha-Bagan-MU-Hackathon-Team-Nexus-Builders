@@ -286,7 +286,8 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
         slo = compute(scenario, service)  # same 404s as /slo for an unknown scenario or service; never guessed
         logs, spans, changes = evidence.logs(scenario), evidence.spans(scenario), evidence.changes(scenario)
         metrics = observations.metrics(scenario)
-        chain, reasoning = attribute(service, logs, metrics, spans, changes), {"adapter": "rules", "used": "rules"}
+        chain, reasoning = attribute(service, logs, metrics, spans, changes), {
+            "adapter": "rules", "used": "rules", "injection_suspected": suspected_injection(changes)}  # with or without a model
         if reasoner and not slo["no_incident"]:
             chain, reasoning = reason(scenario, service, logs, metrics, spans, changes, chain)
         records = {x.id: {"type": t, **asdict(x)} for t, items in

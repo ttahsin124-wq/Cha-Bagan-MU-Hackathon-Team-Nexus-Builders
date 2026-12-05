@@ -186,7 +186,8 @@ function verdict(d) {
 const open = (id, recs) => `<details><summary><code>${esc(id)}</code></summary><pre>${esc(JSON.stringify(recs[id] ?? "not found", null, 2))}</pre></details>`;
 
 function reasoningBox(r) {
-  if (!r || r.adapter === "rules") return `<p class="note">Reasoning: <b>rules only</b> (no model configured: set NVIDIA_API_KEY in .env).</p>`;
+  if (!r || r.adapter === "rules") return `<p class="note">Reasoning: <b>rules only</b> (no model configured: set NVIDIA_API_KEY in .env).</p>`
+    + (r?.injection_suspected?.length ? `<p class="err">⚠ Suspected prompt injection in the message of ${r.injection_suspected.map(i => `<code>${esc(i)}</code>`).join(", ")}: treated as data, never followed.</p>` : "");
   const cls = r.used === "model" ? "ok" : r.outcome?.startsWith("rejected") ? "bad" : "warn";
   const meta = [r.model && `model <code>${esc(r.model)}</code>`, r.ms != null && `${n(r.ms)} ms`, r.tokens && `${n(r.tokens)} tokens`].filter(Boolean).join(" · ");
   const viol = r.violations?.length ? `<ul>${r.violations.map(v => `<li>${esc(v)}</li>`).join("")}</ul>` : "";
