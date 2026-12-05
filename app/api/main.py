@@ -32,6 +32,7 @@ from app.core.ports import (ActionStore, AuditStore, Clock, EvidenceStore, Obser
                             Remediation)
 
 WEB = Path(__file__).resolve().parents[2] / "web" / "index.html"
+RUNNER = WEB.with_name("run.html")
 
 
 class ApiError(Exception):
@@ -235,6 +236,11 @@ def create_app(db_path: str | None = None, config_path: str | None = None, safet
     @app.get("/", include_in_schema=False)
     def index():
         return FileResponse(WEB)
+
+    @app.get("/run", include_in_schema=False)
+    def runner():
+        """The incident runner: send an incident and watch each stage decide, one at a time."""
+        return FileResponse(RUNNER)
 
     @app.get("/health")
     def health():
